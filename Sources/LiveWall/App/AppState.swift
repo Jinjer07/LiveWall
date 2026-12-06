@@ -20,6 +20,7 @@ final class AppState: ObservableObject {
     let steamAccount = SteamAccount()
     let snow = SnowController()
     let lockScreen = LockScreenSync()
+    let crashGuard = CrashGuard()
     var ambient: AmbientState { ambientService.state }
 
     @Published var settings: AppSettings {
@@ -79,6 +80,9 @@ final class AppState: ObservableObject {
     func bootstrap() {
         guard !bootstrapped else { return }
         bootstrapped = true
+        // До первых обоев: если система дважды подряд аварийно перезагрузилась вскоре после запуска — без обоев.
+        crashGuard.begin()
+        engine.safeMode = crashGuard.safeStart
         RuntimeFiles.install()
         library.cleanupOrphans()
         library.fixAnimatedPreviews()
@@ -94,7 +98,8 @@ final class AppState: ObservableObject {
         // Экран блокировки выключен, а системной картинкой ещё стоит стоп-кадр LiveWall — вернуть прежнюю
         if !settings.lockScreenSync { lockScreen.restoreOriginals() }
         monitor.start()
-        snow.start()
+        if !engine.safeMode { snow.start() }
+        DebugHooks.install(self)
         mouse.handler = { [weak self] kind, p in self?.engine.handleMouse(kind, at: p) }
         applyRuntimeSettings()
         updateAudioCapture()
@@ -110,7 +115,16 @@ final class AppState: ObservableObject {
         if CommandLine.arguments.contains("--import-workshop") { steam.importAllAsPlaylist() }
     }
 
+    /// Включить обои после безопасного запуска (кнопка в окне или выбор обоев).
+    func resumeAfterSafeStart() {
+        guard engine.safeMode else { return }
+        crashGuard.resume()
+        engine.safeMode = false
+        snow.start()
+    }
+
     func shutdown() {
+        crashGuard.end()
         library.save()
         saveState()
         audio.stop()

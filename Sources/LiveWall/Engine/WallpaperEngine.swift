@@ -3,6 +3,7 @@ import Combine
 
 /// Окно, живущее на уровне рабочего стола: под иконками, над системной картинкой.
 final class DesktopWindow: NSWindow {
+    private let probe = LeakProbe("DesktopWindow")
     let container = NSView()
 
     init(frame: CGRect) {
@@ -46,7 +47,7 @@ final class WallpaperEngine: ObservableObject {
         var paused = false
         init(info: ScreenInfo) {
             self.info = info
-            self.window = DesktopWindow(frame: info.frame)
+            self.window = DesktopWindow(frame: LeakProbe.isolatedTest ? info.frame.offsetBy(dx: 40000, dy: 40000) : info.frame)
         }
     }
 
@@ -89,8 +90,8 @@ final class WallpaperEngine: ObservableObject {
         return ScreenInfo(key: key, name: s.localizedName, frame: s.frame, cgBounds: CGDisplayBounds(id), displayID: id)
     }
 
-    func rebuildScreens() {
-        let infos = NSScreen.screens.map(Self.screenInfo)
+    func rebuildScreens(using override: [ScreenInfo]? = nil) {
+        let infos = override ?? NSScreen.screens.map(Self.screenInfo)
         guard infos != screens || slots.isEmpty else { return }
         for slot in slots.values {
             slot.renderer?.stop()
@@ -104,8 +105,12 @@ final class WallpaperEngine: ObservableObject {
 
     var unionFrame: CGRect { screens.reduce(CGRect.null) { $0.union($1.frame) } }
 
+    /// Безопасный запуск после аварийных перезагрузок системы: обои не рисуются, пока пользователь их не включит.
+    var safeMode = false { didSet { if safeMode != oldValue { refresh() } } }
+
     func desiredItem(for key: String) -> String? {
-        settings.spanMode ? spanItemID : assignments[key]
+        if safeMode { return nil }
+        return settings.spanMode ? spanItemID : assignments[key]
     }
 
     var primaryItemID: String? { screens.first.flatMap { desiredItem(for: $0.key) } }
@@ -117,6 +122,7 @@ final class WallpaperEngine: ObservableObject {
     // MARK: Назначение обоев
 
     func apply(_ id: String?, screen: String?) {
+        if safeMode, id != nil { app?.resumeAfterSafeStart() }   // пользователь сам выбрал обои
         if settings.spanMode {
             spanItemID = id
         } else if let screen {

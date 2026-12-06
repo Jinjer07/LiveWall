@@ -637,6 +637,7 @@ private extension Double {
 
 @MainActor
 final class SnowOverlay {
+    private let probe = LeakProbe("SnowOverlay")
     let screenKey: String
     let window: NSWindow
     let canvas: SnowCanvas

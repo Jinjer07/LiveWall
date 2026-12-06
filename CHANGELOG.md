@@ -2,6 +2,17 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
+## [1.8.0] — 2026-12-06
+
+### Added
+- **Boot-loop protection.** An ordinary app can't crash the macOS kernel, but a wallpaper that drives the GPU right after login can trigger a graphics-driver or WindowServer crash, especially on beta macOS. With LiveWall launching at login, that could become a loop: login → wallpaper → crash → restart. LiveWall now remembers each session. If the Mac crashes and restarts twice in a row within 10 minutes of LiveWall starting, the next launch is a safe start: no wallpapers and no snow, the window opens with an explanation, and wallpapers come back only when you press “Turn on wallpapers” or pick one. A normal quit, shutdown, restart or logout never counts as a crash, and 10 minutes of normal running resets the counter.
+
+### Fixed
+- **Small memory leak in web wallpapers.** If a web, shader or scene page never finished loading (for example after WebKit crashed during sleep and recovery gave up), every update (system info every 3 s, weather, pause) was queued in memory forever. Settings now keep only their latest value and the queue is capped.
+
+### Checked
+- 100 simulated sleep → displays gone → wake cycles across video, web, Metal scene and shader wallpapers: memory stayed flat (±1 MB), exactly one wallpaper window and renderer survived each cycle, and old WebKit processes were closed. LiveWall's disk cache is about 23 MB and doesn't grow. Nothing runs while the Mac is asleep, so nothing can build up during sleep or hibernation.
+
 ## [1.7.2] — 2026-11-25
 
 ### Fixed

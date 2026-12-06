@@ -139,7 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Только одна копия LiveWall: вторая (например, автозапуск после восстановления окон)
         // просит первую показать окно и сразу выходит, не трогая состояние и рабочий стол.
         let me = ProcessInfo.processInfo.processIdentifier
-        if let id = Bundle.main.bundleIdentifier,
+        if !LeakProbe.isolatedTest, let id = Bundle.main.bundleIdentifier,
            NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: { $0.processIdentifier != me && !$0.isTerminated }) {
             if !CommandLine.arguments.contains("--background") {
                 DistributedNotificationCenter.default().postNotificationName(Self.showWindowNote, object: nil, userInfo: nil, deliverImmediately: true)
@@ -179,6 +179,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
+        }
+        // Безопасный запуск: показать окно с объяснением, даже при автозапуске в фоне
+        if AppState.shared.crashGuard.safeStart, !LeakProbe.isolatedTest {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { MainActor.assumeIsolated { MainWindow.show() } }
         }
     }
 

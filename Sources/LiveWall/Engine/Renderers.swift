@@ -107,6 +107,7 @@ func contentsGravity(_ fill: String?) -> CALayerContentsGravity {
 final class VideoRenderer: WallpaperRenderer {
     private let host = LayerHostView(frame: .zero)
     var view: NSView { host }
+    private let probe = LeakProbe("VideoRenderer")
     private let player = AVQueuePlayer()
     private var looper: AVPlayerLooper?
     private let playerLayer = AVPlayerLayer()
@@ -173,6 +174,7 @@ final class VideoRenderer: WallpaperRenderer {
 final class ImageRenderer: WallpaperRenderer {
     private let host = LayerHostView(frame: .zero)
     var view: NSView { host }
+    private let probe = LeakProbe("ImageRenderer")
     private let imageLayer = CALayer()
     private let item: WallpaperItem
     private let slideshow: Bool

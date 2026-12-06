@@ -136,6 +136,7 @@ struct MainView: View {
                 Theme.bg2
                 VStack(spacing: 0) {
                     if Theme.festive { Color.clear.frame(height: 14) }   // место под гирлянду
+                    SafeStartBanner()
                     UpdateBanner()
                     content
                     .id(app.sidebar ?? .library)
@@ -393,6 +394,35 @@ struct MiniAudioBars: NSViewRepresentable {
                 bars[i].frame = CGRect(x: CGFloat(i) * step, y: 0, width: 2.5, height: bh)
             }
             CATransaction.commit()
+        }
+    }
+}
+
+/// Предупреждение о безопасном запуске (см. CrashGuard).
+struct SafeStartBanner: View {
+    @EnvironmentObject var app: AppState
+    @ObservedObject var guardian = AppState.shared.crashGuard
+
+    var body: some View {
+        Group {
+            if guardian.safeStart {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "exclamationmark.shield.fill").font(.system(size: 22)).foregroundStyle(Theme.scarlet)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(tr("Обои не запущены: безопасный режим")).font(.system(size: 13.5, weight: .bold)).foregroundStyle(Theme.text)
+                        Text(tr("Система несколько раз подряд аварийно перезагружалась вскоре после запуска LiveWall. Чтобы не попасть в цикл перезагрузок, обои выключены. Если сбои были не из-за обоев — включите их снова. Если повторится — обновите macOS или выберите обои попроще (картинка или видео)."))
+                            .font(.system(size: 12)).foregroundStyle(Theme.text2).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Button(tr("Включить обои")) { withAnimation(Theme.spring) { app.resumeAfterSafeStart() } }
+                        .buttonStyle(CrimsonButtonStyle())
+                }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Theme.panelHi))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.crimson.opacity(0.7)))
+                .padding(.horizontal, 16).padding(.top, 12)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
         }
     }
 }

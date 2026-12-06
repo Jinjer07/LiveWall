@@ -41,6 +41,7 @@ enum WebViewFactory {
 final class WebRenderer: NSObject, WallpaperRenderer, WKNavigationDelegate, WKScriptMessageHandler {
     enum Mode { case web, shader, scene, media(String) }
 
+    private let probe = LeakProbe("WebRenderer")
     private(set) var webView: WKWebView!
     var view: NSView { webView }
     var onError: ((String) -> Void)?
@@ -101,8 +102,15 @@ final class WebRenderer: NSObject, WallpaperRenderer, WKNavigationDelegate, WKSc
 
     func js(_ s: String) {
         guard !stopped else { return }
-        if loaded { webView.evaluateJavaScript(s, completionHandler: nil) } else { pending.append(s) }
+        if loaded { webView.evaluateJavaScript(s, completionHandler: nil); return }
+        // Страница ещё не загружена (или так и не загрузилась после сбоя WebKit во время сна):
+        // очередь не должна расти бесконечно. Настройки (send) хранятся отдельно и повторяются при загрузке.
+        pending.append(s)
+        if pending.count > 32 { pending.removeFirst(pending.count - 32) }
     }
+
+    /// Порядок, в котором состояние повторяется после загрузки страницы.
+    private static let stateKeys = ["fps", "smart", "volume", "props", "ambient", "info", "pause"]
 
     func stop() {
         stopped = true
@@ -114,10 +122,16 @@ final class WebRenderer: NSObject, WallpaperRenderer, WKNavigationDelegate, WKSc
 
     func setPaused(_ p: Bool) {
         paused = p
-        js("__lwPause(\(p))")
+        send("pause", "__lwPause(\(p))")
     }
 
-    private func send(_ key: String, _ script: String) { state[key] = script; js(script) }
+    /// Последнее значение каждой настройки: до загрузки страницы только запоминается
+    /// (повторяется в didFinish), после — сразу отправляется.
+    private func send(_ key: String, _ script: String) {
+        state[key] = script
+        guard !stopped, loaded else { return }
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
 
     func setVolume(_ v: Float) { send("volume", "__lwVolume(\(v))") }
     func setFPS(_ fps: Int) { send("fps", "__lwFPS(\(fps))") }
@@ -142,9 +156,7 @@ final class WebRenderer: NSObject, WallpaperRenderer, WKNavigationDelegate, WKSc
             MainActor.assumeIsolated {
                 guard let self, !self.stopped else { return }
                 self.reloadScheduled = false
-                self.start()
-                for key in ["fps", "smart", "volume", "props", "ambient", "info"] { if let sc = self.state[key] { self.js(sc) } }
-                self.js("__lwPause(\(self.paused))")
+                self.start()   // didFinish повторит всё сохранённое состояние
             }
         }
     }
@@ -180,6 +192,7 @@ final class WebRenderer: NSObject, WallpaperRenderer, WKNavigationDelegate, WKSc
         guard !stopped, !loaded else { return }
         loaded = true
         if let s = initScript { webView.evaluateJavaScript(s, completionHandler: nil) }
+        for key in Self.stateKeys { if let sc = state[key] { webView.evaluateJavaScript(sc, completionHandler: nil) } }
         let p = pending
         pending.removeAll()
         for s in p { webView.evaluateJavaScript(s, completionHandler: nil) }

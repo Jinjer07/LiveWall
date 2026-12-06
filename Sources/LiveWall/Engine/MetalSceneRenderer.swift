@@ -213,6 +213,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     private var bassAvg = 0.0
     private var paused = false, stopped = false
     private var needFrames = 0
+    private let probe = LeakProbe("MetalRenderer")
     private var timer: DispatchSourceTimer?
     private let inFlight = DispatchSemaphore(value: 3)
     private var frameIndex = 0

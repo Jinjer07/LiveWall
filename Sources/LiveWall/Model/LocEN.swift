@@ -497,6 +497,9 @@ steamcmd не найден ||| steamcmd not found
 Фонари ||| Street lights
 Событие ||| Event
 Музыка ||| Music
+Обои не запущены: безопасный режим ||| Wallpapers are off: safe mode
+Система несколько раз подряд аварийно перезагружалась вскоре после запуска LiveWall. Чтобы не попасть в цикл перезагрузок, обои выключены. Если сбои были не из-за обоев — включите их снова. Если повторится — обновите macOS или выберите обои попроще (картинка или видео). ||| Your Mac crashed and restarted several times in a row shortly after LiveWall started. To avoid a restart loop, wallpapers are turned off. If the crashes weren't caused by wallpapers, turn them back on. If it happens again, update macOS or pick a simpler wallpaper (an image or a video).
+Включить обои ||| Turn on wallpapers
 Например, Москва или Baku ||| E.g. London or Baku
 Введите название города ||| Enter a city name
 Пауза, когда активна другая программа ||| Pause when another app is focused
