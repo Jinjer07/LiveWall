@@ -2,6 +2,17 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
+## [1.9.0] — 2026-12-08
+
+### Added
+- **HEVC on import** (Settings → Performance, on by default). Animated GIF and WebP become HEVC video and play on the video decoder instead of WebKit (a test GIF went from 379 KB to 199 KB). H.264 video is re-encoded to HEVC at about 55% of its bitrate (a 48.8 MB Workshop video became 26.8 MB, same length and sound, PSNR ≈ 47.5 dB) and is kept only if it is at least 10% smaller. Existing items: right-click → “Transcode to HEVC”. For ordinary video the gain is file size: Macs decode H.264 and HEVC in hardware at about the same CPU cost.
+- **Battery mode.** An optional FPS cap on battery power (10/15/24/30) that switches by itself when the charger is plugged in or out, and a still frame while macOS Low Power Mode is on (on by default).
+- **3D wallpapers from a photo** (Add → “3D wallpaper from photo…”, or right-click an image). Near parts of the photo follow the mouse more than far ones, with a slow sway when the mouse is still; depth strength, focus and sway are adjustable. Depth comes from the photo itself when it has it (iPhone Portrait mode); otherwise it is estimated (main subject near, background receding upward), which works well on landscapes and barely shows on full-frame portraits. About 3% CPU while swaying.
+
+### Fixed
+- **Black screen instead of a video wallpaper.** A video player created while paused (for example right after sleep, while the screen was covered by windows) never showed a frame, and after wake the player could stay stopped. Video wallpapers now keep the first frame under the player, reconnect it on wake, and restart a stalled or failed player.
+- Dragging in a symbolic link to a file imported the link instead of the file, and it broke in the library.
+
 ## [1.8.0] — 2026-12-06
 
 ### Added
