@@ -6,6 +6,8 @@ import AVFoundation
 final class LibraryStore: ObservableObject {
     @Published private(set) var items: [WallpaperItem] = []
     @Published var thumbVersion = 0
+    /// Обои, которые сейчас перекодируются в HEVC.
+    @Published var transcoding: Set<String> = []
 
     private var saveWork: DispatchWorkItem?
 
@@ -88,6 +90,7 @@ final class LibraryStore: ObservableObject {
                 add(item)
                 ok.append(item)
                 generatePreview(for: item)
+                if AppState.shared.settings.transcodeHEVC { transcode(item.id, quiet: true) }
             } catch {
                 errs.append("\(u.lastPathComponent): \(error.localizedDescription)")
             }
@@ -95,7 +98,9 @@ final class LibraryStore: ObservableObject {
         return (ok, errs)
     }
 
-    private func importOne(_ url: URL) throws -> WallpaperItem {
+    private func importOne(_ link: URL) throws -> WallpaperItem {
+        // Символическая ссылка скопировалась бы как ссылка и сломалась бы в библиотеке — берём сам файл
+        let url = link.resolvingSymlinksInPath()
         let fm = FileManager.default
         let title = url.deletingPathExtension().lastPathComponent
         if fm.isDirectory(url) {

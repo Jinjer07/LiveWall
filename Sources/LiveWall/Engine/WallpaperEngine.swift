@@ -191,7 +191,7 @@ final class WallpaperEngine: ObservableObject {
         v.alphaValue = 0
         slot.window.container.addSubview(v)
         slot.window.orderFrontRegardless()
-        r.setFPS(settings.fpsLimit)
+        r.setFPS(effectiveFPS)
         r.setSmartFPS(smartIdle)
         r.applyProperties(item.properties)
         if let a = app?.ambient { r.setAmbient((settings.ambientEnabled ? a : AmbientState()).js) }
@@ -229,13 +229,22 @@ final class WallpaperEngine: ObservableObject {
     // MARK: Пауза, звук, FPS
 
     func applySettings() {
-        for slot in slots.values { slot.renderer?.setFPS(settings.fpsLimit); slot.renderer?.setSmartFPS(smartIdle) }
+        appliedFPS = effectiveFPS
+        for slot in slots.values { slot.renderer?.setFPS(appliedFPS); slot.renderer?.setSmartFPS(smartIdle) }
         applyVolume()
         updatePauseStates()
     }
 
+    /// Лимит кадров с учётом батареи: от батареи — не больше settings.batteryFPS.
+    var effectiveFPS: Int {
+        let s = settings
+        guard s.batteryFPS > 0, app?.monitor.onBattery == true else { return s.fpsLimit }
+        return min(s.fpsLimit, s.batteryFPS)
+    }
+    private var appliedFPS = 0
+
     /// Частота кадров в покое при умном FPS (0 — выключено).
-    var smartIdle: Int { settings.smartFPS ? min(20, settings.fpsLimit) : 0 }
+    var smartIdle: Int { settings.smartFPS ? min(20, effectiveFPS) : 0 }
 
     func applyVolume() {
         let v: Float = settings.muted ? 0 : Float(settings.volume)
@@ -246,10 +255,16 @@ final class WallpaperEngine: ObservableObject {
 
     func updatePauseStates() {
         guard let m = app?.monitor else { return }
+        // Подключили/отключили зарядку — поменять лимит кадров
+        if effectiveFPS != appliedFPS {
+            appliedFPS = effectiveFPS
+            for slot in slots.values { slot.renderer?.setFPS(appliedFPS); slot.renderer?.setSmartFPS(smartIdle) }
+        }
         let s = settings
         let global = userPaused
             || (s.pauseOnLock && (m.isLocked || m.isAsleep))
             || (s.pauseOnBattery && m.onBattery)
+            || (s.pauseOnLowPower && m.lowPowerMode)
             || (s.pauseWhenAppFocused && m.otherAppFocused)
         for (key, slot) in slots {
             let p = global

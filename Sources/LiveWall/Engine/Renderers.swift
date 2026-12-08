@@ -39,6 +39,8 @@ enum RendererFactory {
         switch item.type {
         case .video:
             r = FileKinds.avPlayable.contains(ext) ? VideoRenderer(item: item) : WebRenderer(item: item, mode: .media("video"))
+        case .image where DepthPhoto.isDepthItem(item):
+            r = DepthRenderer.make(item: item) ?? ImageRenderer(item: item, slideshow: false)
         case .image:
             r = (ext == "gif" || ext == "webp") ? WebRenderer(item: item, mode: .media("image")) : ImageRenderer(item: item, slideshow: false)
         case .slideshow:

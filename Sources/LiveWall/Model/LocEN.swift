@@ -497,6 +497,33 @@ steamcmd не найден ||| steamcmd not found
 Фонари ||| Street lights
 Событие ||| Event
 Музыка ||| Music
+От батареи: ограничение FPS ||| On battery: FPS limit
+Как от сети ||| Same as on power
+Когда Mac работает от батареи, обои рисуются не чаще выбранного — заряд тратится меньше ||| On battery, wallpapers draw no faster than this, so the battery lasts longer
+Статичный кадр в режиме энергосбережения ||| Still frame in Low Power Mode
+Когда в macOS включён режим энергосбережения, обои замирают на текущем кадре ||| When macOS Low Power Mode is on, wallpapers freeze on the current frame
+Перекодировать в HEVC при импорте ||| Convert to HEVC on import
+Анимированные GIF и WebP становятся видео: их рисует видеочип, а не процессор. Видео H.264 пережимается, если файл заметно уменьшится ||| Animated GIF and WebP become video, decoded by the media engine instead of the CPU. H.264 video is re-encoded if the file gets noticeably smaller
+Перекодировать в HEVC ||| Convert to HEVC
+Перекодируется в HEVC… ||| Converting to HEVC…
+не удалось прочитать картинку ||| couldn't read the image
+кодек HEVC недоступен ||| HEVC encoder is unavailable
+Не удалось перекодировать «%@»: %@ ||| Couldn't convert “%@”: %@
+«%@» уже оптимально: HEVC не уменьшит файл ||| “%@” is already optimal: HEVC won't make it smaller
+«%@» перекодировано в HEVC: %@ → %@ ||| “%@” converted to HEVC: %@ → %@
+не удалось построить карту глубины ||| couldn't build the depth map
+в файле нет видео ||| the file has no video
+не удалось прочитать видео ||| couldn't read the video
+Сила объёма ||| Depth strength
+Точка фокуса (0 — даль, 1 — ближний план) ||| Focus point (0 — far, 1 — near)
+Медленное покачивание ||| Gentle sway
+использована глубина, снятая камерой ||| using depth captured by the camera
+3D-обои из фото… ||| 3D wallpaper from photo…
+Сделать 3D-обои из этого фото ||| Make 3D wallpaper from this photo
+Строю карту глубины… ||| Building depth map…
+3D-обои готовы: %@ ||| 3D wallpaper ready: %@
+3D-обои готовы. Подвигайте мышью ||| 3D wallpaper ready. Move the mouse
+Не удалось сделать 3D-обои: %@ ||| Couldn't make 3D wallpaper: %@
 Обои не запущены: безопасный режим ||| Wallpapers are off: safe mode
 Система несколько раз подряд аварийно перезагружалась вскоре после запуска LiveWall. Чтобы не попасть в цикл перезагрузок, обои выключены. Если сбои были не из-за обоев — включите их снова. Если повторится — обновите macOS или выберите обои попроще (картинка или видео). ||| Your Mac crashed and restarted several times in a row shortly after LiveWall started. To avoid a restart loop, wallpapers are turned off. If the crashes weren't caused by wallpapers, turn them back on. If it happens again, update macOS or pick a simpler wallpaper (an image or a video).
 Включить обои ||| Turn on wallpapers

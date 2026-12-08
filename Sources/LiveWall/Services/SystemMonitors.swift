@@ -41,6 +41,8 @@ final class PerformanceMonitor {
     /// Экраны, где рабочий стол закрыт окнами на ≥85% — обои не видны, рисовать незачем.
     private(set) var coveredScreens: Set<String> = []
     private(set) var onBattery = false
+    /// Режим энергосбережения macOS (Low Power Mode).
+    private(set) var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
     private(set) var isLocked = false
     private(set) var isAsleep = false
     /// Активна другая программа (не рабочий стол/Finder и не сам LiveWall).
@@ -76,6 +78,7 @@ final class PerformanceMonitor {
         on(ws, NSWorkspace.sessionDidBecomeActiveNotification) { $0.isLocked = false }
         on(dn, Notification.Name("com.apple.screenIsLocked")) { $0.isLocked = true }
         on(dn, Notification.Name("com.apple.screenIsUnlocked")) { $0.isLocked = false }
+        on(NotificationCenter.default, .NSProcessInfoPowerStateDidChange) { $0.lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled }
         on(ws, NSWorkspace.activeSpaceDidChangeNotification) { $0.check(notify: false) }
         on(ws, NSWorkspace.didActivateApplicationNotification) { $0.check(notify: false) }
         check()
@@ -113,9 +116,11 @@ final class PerformanceMonitor {
             battery = type == "Battery Power"
         }
         let focused = Self.isOtherAppFrontmost()
+        let low = ProcessInfo.processInfo.isLowPowerModeEnabled
         let changed = full != fullscreenScreens || maxed != maximizedScreens || battery != onBattery || covered != coveredScreens
-            || focused != otherAppFocused
+            || focused != otherAppFocused || low != lowPowerMode
         fullscreenScreens = full; maximizedScreens = maxed; onBattery = battery; coveredScreens = covered; otherAppFocused = focused
+        lowPowerMode = low
         if changed && notify { onChange?() }
         if changed && !notify { onChange?() }
     }

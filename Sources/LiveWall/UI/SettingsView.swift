@@ -59,6 +59,8 @@ struct SettingsView: View {
                 }
                 Toggle(tr("Умный FPS"), isOn: b(\.smartFPS))
                     .help(tr("В покое обои рисуются не чаще 20 кадров/с, а при движении мыши и на ударах в музыке — до выбранного лимита"))
+                Toggle(tr("Перекодировать в HEVC при импорте"), isOn: b(\.transcodeHEVC))
+                    .help(tr("Анимированные GIF и WebP становятся видео: их рисует видеочип, а не процессор. Видео H.264 пережимается, если файл заметно уменьшится"))
                 Toggle(tr("Сцены на Metal (быстрее)"), isOn: b(\.nativeScenes))
                     .help(tr("Сцены рисуются напрямую на видеокарте, без веб-движка. Выключите, если какая-то сцена выглядит не так, как раньше"))
                 Toggle(tr("Пауза, когда приложение открыто на весь экран"), isOn: b(\.pauseOnFullscreen))
@@ -67,6 +69,14 @@ struct SettingsView: View {
                 Toggle(tr("Пауза, когда активна другая программа"), isOn: b(\.pauseWhenAppFocused))
                     .help(tr("Обои идут, только пока вы на рабочем столе (Finder) или в LiveWall"))
                 Toggle(tr("Пауза при работе от батареи"), isOn: b(\.pauseOnBattery))
+                Picker(tr("От батареи: ограничение FPS"), selection: b(\.batteryFPS)) {
+                    Text(tr("Как от сети")).tag(0)
+                    ForEach([10, 15, 24, 30], id: \.self) { Text(tr("%@ кадров/с", $0)).tag($0) }
+                }
+                .disabled(app.settings.pauseOnBattery)
+                .help(tr("Когда Mac работает от батареи, обои рисуются не чаще выбранного — заряд тратится меньше"))
+                Toggle(tr("Статичный кадр в режиме энергосбережения"), isOn: b(\.pauseOnLowPower))
+                    .help(tr("Когда в macOS включён режим энергосбережения, обои замирают на текущем кадре"))
                 Toggle(tr("Пауза при блокировке экрана и сне дисплея"), isOn: b(\.pauseOnLock))
                 Toggle(tr("Пауза всех обоев"), isOn: $engine.userPaused)
             }

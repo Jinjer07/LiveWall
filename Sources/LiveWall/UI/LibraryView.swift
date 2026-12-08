@@ -213,6 +213,7 @@ struct LibraryView: View {
                 let urls = Panels.openFiles(types: [UTType(filenameExtension: "wallpkg") ?? .zip], directories: false)
                 report(library.importURLs(urls))
             }
+            Button(tr("3D-обои из фото…")) { makeDepth(Panels.openFiles(types: [.image], directories: false).first) }
             Divider()
             Button(tr("Новый шейдер")) {
                 let it = library.createShader()
@@ -262,6 +263,15 @@ struct LibraryView: View {
             var it = item; it.favorite.toggle(); library.update(it)
         }
         if item.type == .scene { Button(tr("Открыть в редакторе")) { app.openEditor(item) } }
+        if item.type == .image, !DepthPhoto.isDepthItem(item), Transcoder.kind(of: item.entryURL) == nil {
+            Button(tr("Сделать 3D-обои из этого фото")) { makeDepth(item.entryURL) }
+        }
+        if library.canTranscode(item) {
+            Button(library.transcoding.contains(item.id) ? tr("Перекодируется в HEVC…") : tr("Перекодировать в HEVC")) {
+                library.transcode(item.id, quiet: false)
+            }
+            .disabled(library.transcoding.contains(item.id))
+        }
         Button(tr("Показать в Finder")) { NSWorkspace.shared.activateFileViewerSelecting([item.entryURL]) }
         Button(tr("Экспорт в .wallpkg…")) { export(item) }
         Divider()
@@ -275,6 +285,19 @@ struct LibraryView: View {
         guard let url = Panels.save(name: item.title + ".wallpkg", ext: "wallpkg") else { return }
         do { try library.exportPackage(item, to: url); app.showToast(tr("Экспортировано: %@", url.lastPathComponent)) }
         catch { app.showToast(tr("Ошибка экспорта: %@", error.localizedDescription)) }
+    }
+
+    private func makeDepth(_ url: URL?) {
+        guard let url else { return }
+        app.showToast(tr("Строю карту глубины…"))
+        library.createDepthWallpaper(from: url) { item, note in
+            if let item {
+                withAnimation(Theme.spring) { selection = [item.id] }
+                app.showToast(note.map { tr("3D-обои готовы: %@", $0) } ?? tr("3D-обои готовы. Подвигайте мышью"))
+            } else {
+                app.showToast(tr("Не удалось сделать 3D-обои: %@", note ?? ""))
+            }
+        }
     }
 
     private func report(_ r: (imported: [WallpaperItem], errors: [String])) {

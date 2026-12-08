@@ -206,6 +206,8 @@ struct AppSettings: Codable, Equatable {
     var pauseWhenCovered = true
     var pauseWhenAppFocused = false   // пауза, пока активна другая программа
     var pauseOnBattery = false
+    var batteryFPS = 0                 // от батареи: не больше стольких кадров/с (0 — как от сети)
+    var pauseOnLowPower = true         // режим энергосбережения macOS → статичный кадр
     var pauseOnLock = true
     var volume: Double = 0.5
     var muted = true
@@ -246,6 +248,7 @@ struct AppSettings: Codable, Equatable {
     var snowPauseOnReduceMotion = false // «Уменьшить движение» в Универсальном доступе
     // Экран блокировки показывает стоп-кадр текущих обоев (системная картинка рабочего стола)
     var lockScreenSync = true
+    var transcodeHEVC = true            // при импорте пережимать видео в HEVC (аппаратное декодирование)
 }
 
 struct PersistedState: Codable {

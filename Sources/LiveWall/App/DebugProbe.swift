@@ -42,6 +42,24 @@ enum DebugHooks {
         dn.addObserver(forName: .init("com.local.livewall.debug.report"), object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { report("report") }
         }
+        // Импорт файла (object — путь) и 3D-обои из фото (object — путь); результат — в лог
+        dn.addObserver(forName: .init("com.local.livewall.debug.import"), object: nil, queue: .main) { [weak app] n in
+            let path = n.object as? String
+            MainActor.assumeIsolated {
+                guard let app, let path else { return }
+                let r = app.library.importURLs([URL(fileURLWithPath: path)])
+                NSLog("LW import %@ -> %@ %@", path, r.imported.map { "\($0.id) \($0.type.rawValue)" }.joined(), r.errors.joined())
+            }
+        }
+        dn.addObserver(forName: .init("com.local.livewall.debug.depth"), object: nil, queue: .main) { [weak app] n in
+            let path = n.object as? String
+            MainActor.assumeIsolated {
+                guard let app, let path else { return }
+                app.library.createDepthWallpaper(from: URL(fileURLWithPath: path)) { item, note in
+                    NSLog("LW depth %@ -> %@ %@", path, item?.id ?? "nil", note ?? "")
+                }
+            }
+        }
     }
 
     static func report(_ tag: String) {

@@ -249,6 +249,7 @@ final class AppState: ObservableObject {
 
     func showToast(_ s: String) {
         toast = s
+        if LeakProbe.enabled { NSLog("LW toast: %@", s) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             MainActor.assumeIsolated { if self?.toast == s { self?.toast = nil } }
         }
