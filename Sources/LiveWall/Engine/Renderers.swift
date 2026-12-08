@@ -113,14 +113,23 @@ final class VideoRenderer: WallpaperRenderer {
     private let player = AVQueuePlayer()
     private var looper: AVPlayerLooper?
     private let playerLayer = AVPlayerLayer()
+    /// Кадр видео под плеером. Плеер, созданный на паузе (например, после сна, пока экран закрыт окнами),
+    /// не показывает ни одного кадра, а после сна иногда теряет картинку — без этого слоя был чёрный экран.
+    private let posterLayer = CALayer()
     private let url: URL
     private var rate: Float = 1
     private var paused = false
+    private var stopped = false
+    private var watchdog: Timer?
+    private var stuckSince: Date?
+    private var wakeObservers: [Any] = []
 
     init(item: WallpaperItem) {
         url = item.entryURL
         playerLayer.player = player
         playerLayer.videoGravity = .resizeAspectFill
+        posterLayer.contentsGravity = .resizeAspectFill
+        host.host(posterLayer)
         host.host(playerLayer)
         player.preventsDisplaySleepDuringVideoPlayback = false
         player.isMuted = true
@@ -128,13 +137,72 @@ final class VideoRenderer: WallpaperRenderer {
     }
 
     func start() {
+        stopped = false
+        loadPoster()
+        startPlayback()
+        // После пробуждения плеер может остаться остановленным, а слой — без картинки: переподключаем
+        let ws = NSWorkspace.shared.notificationCenter
+        if wakeObservers.isEmpty {
+            for n in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+                wakeObservers.append(ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.revive(reason: "wake") }
+                })
+            }
+        }
+        watchdog?.invalidate()
+        watchdog = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.check() }
+        }
+    }
+
+    private func startPlayback() {
+        looper?.disableLooping()
+        player.removeAllItems()
         let templ = AVPlayerItem(asset: AVURLAsset(url: url))
         looper = AVPlayerLooper(player: player, templateItem: templ)
         player.defaultRate = rate
         if !paused { player.play() }
     }
 
+    private func loadPoster() {
+        guard posterLayer.contents == nil else { return }
+        let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 2560, height: 2560)
+        Task { [weak self] in
+            guard let img = try? await gen.image(at: .zero).image else { return }
+            await MainActor.run {
+                CATransaction.begin(); CATransaction.setDisableActions(true)
+                self?.posterLayer.contents = img
+                CATransaction.commit()
+            }
+        }
+    }
+
+    /// Должно играть, но не играет: снова запускаем, а если плеер завис или сломался — пересоздаём.
+    private func check() {
+        guard !stopped, !paused else { stuckSince = nil; return }
+        let failed = player.status == .failed || player.currentItem?.status == .failed || player.currentItem == nil
+        if player.timeControlStatus == .playing && !failed { stuckSince = nil; return }
+        if stuckSince == nil { stuckSince = Date(); player.play(); return }
+        if failed || Date().timeIntervalSince(stuckSince!) > 4 { revive(reason: failed ? "failed" : "stuck") }
+    }
+
+    private func revive(reason: String) {
+        guard !stopped else { return }
+        if ProcessInfo.processInfo.environment["LW_DEBUG"] != nil { NSLog("LW video revive (%@): %@", reason, url.lastPathComponent) }
+        stuckSince = nil
+        playerLayer.player = nil
+        playerLayer.player = player
+        let broken = player.status == .failed || player.currentItem == nil || player.currentItem?.status == .failed
+        if broken || reason == "stuck" { startPlayback() } else if !paused { player.play(); player.rate = rate }
+    }
+
     func stop() {
+        stopped = true
+        watchdog?.invalidate(); watchdog = nil
+        for o in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        wakeObservers = []
         player.pause()
         looper?.disableLooping()
         looper = nil
@@ -143,6 +211,7 @@ final class VideoRenderer: WallpaperRenderer {
 
     func setPaused(_ p: Bool) {
         paused = p
+        stuckSince = nil
         if p { player.pause() } else { player.play(); player.rate = rate }
     }
 
@@ -156,6 +225,7 @@ final class VideoRenderer: WallpaperRenderer {
         player.defaultRate = rate
         if !paused && player.rate != 0 { player.rate = rate }
         playerLayer.videoGravity = gravity(props.value("fill")?.string)
+        posterLayer.contentsGravity = contentsGravity(props.value("fill")?.string)
     }
 
     func snapshot(_ done: @escaping (NSImage?) -> Void) {

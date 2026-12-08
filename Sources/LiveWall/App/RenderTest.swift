@@ -44,6 +44,7 @@ enum RenderTest {
         let env = ProcessInfo.processInfo.environment
         r.setFPS(Int(env["LW_RENDER_FPS"] ?? "") ?? 30)
         r.setSmartFPS(Int(env["LW_RENDER_SMART"] ?? "") ?? 0)
+        if env["LW_RENDER_PAUSED"] != nil { r.setPaused(true) }   // обои, созданные уже на паузе
         r.start()
         current = r
         NSLog("LW render test start %@ %@", item.title, engine)
