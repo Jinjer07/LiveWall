@@ -2,6 +2,11 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
+## [1.16.1] — 2026-12-10
+
+### Fixed
+- Lock screen sync could set an empty 1×1 frame (the canvas colour) as the system wallpaper and lock screen picture: right after launch or wake the frame was captured before the scene had been laid out and drawn. The renderer now refuses to snapshot until it has a real size and all textures are loaded, the sync retries every 2 s (up to 6 times, then the cover), and a frame smaller than a quarter of the screen is never set.
+
 ## [1.16.0] — 2026-12-09
 
 ### Added

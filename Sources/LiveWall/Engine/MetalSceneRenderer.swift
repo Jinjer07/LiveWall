@@ -892,6 +892,9 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     }
 
     func snapshot(_ done: @escaping (NSImage?) -> Void) {
+        // До первой раскладки размер ещё 1×1, а пока грузятся текстуры, кадр неполный — снимать рано
+        if host.bounds.width > 1 && host.bounds.height > 1 { updateLayout() }
+        guard W > 1, H > 1, loading.isEmpty else { done(nil); return }
         let w = Int(W * DPR), h = Int(H * DPR)
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: max(1, w), height: max(1, h), mipmapped: false)
         td.usage = [.renderTarget, .shaderRead]

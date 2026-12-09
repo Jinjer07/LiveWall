@@ -112,12 +112,31 @@ final class LockScreenSync {
         }
     }
 
-    private func snapshot(item: WallpaperItem, screen: NSScreen, key: String) {
+    /// Кадр годится, только если он не меньше четверти экрана: пустой холст 1×1 до первой отрисовки не ставим.
+    static func usable(_ img: NSImage?, for screen: NSScreen) -> Bool {
+        guard let img, img.isValid, let rep = img.representations.first else { return false }
+        let need = screen.frame.width * screen.backingScaleFactor / 4
+        return CGFloat(max(rep.pixelsWide, rep.pixelsHigh)) >= max(64, need)
+    }
+
+    private func snapshot(item: WallpaperItem, screen: NSScreen, key: String, attempt: Int = 0) {
         app?.engine.snapshotActive(itemID: item.id) { [weak self] img in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if let img, img.isValid {
+                if Self.usable(img, for: screen), let img {
                     self.write(img, item: item, screen: screen, key: key)
+                } else if attempt < 6 {
+                    // Обои ещё не нарисовались (запуск, пробуждение) — пробуем позже
+                    let work = DispatchWorkItem { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self, self.enabled, self.app?.engine.desiredItem(for: key) == item.id else { return }
+                            self.pending[key] = nil
+                            self.snapshot(item: item, screen: screen, key: key, attempt: attempt + 1)
+                        }
+                    }
+                    self.pending[key]?.cancel()
+                    self.pending[key] = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
                 } else if let p = item.previewURL, FileManager.default.fileExists(atPath: p.path) {
                     self.set(fileImage: p, item: item, screen: screen, key: key)   // запасной вариант — обложка
                 }
@@ -126,6 +145,7 @@ final class LockScreenSync {
     }
 
     private func write(_ img: NSImage, item: WallpaperItem, screen: NSScreen, key: String) {
+        guard Self.usable(img, for: screen) else { return }
         guard let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
               let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9]) else { return }
         try? FileManager.default.createDirectory(at: Self.dir, withIntermediateDirectories: true)
