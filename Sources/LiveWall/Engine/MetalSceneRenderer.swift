@@ -578,6 +578,7 @@ private final class MetalShared {
     let device: MTLDevice
     let queue: MTLCommandQueue
     let sampler: MTLSamplerState
+    let repeatSampler: MTLSamplerState
     let white: MTLTexture
     private var quad: [String: MTLRenderPipelineState] = [:]
     private var part: [String: MTLRenderPipelineState] = [:]
@@ -647,6 +648,9 @@ private final class MetalShared {
         sd.sAddressMode = .clampToEdge; sd.tAddressMode = .clampToEdge
         guard let s = d.makeSamplerState(descriptor: sd) else { return nil }
         sampler = s
+        sd.sAddressMode = .repeat; sd.tAddressMode = .repeat
+        guard let rs = d.makeSamplerState(descriptor: sd) else { return nil }
+        repeatSampler = rs
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 1, height: 1, mipmapped: false)
         guard let w = d.makeTexture(descriptor: td) else { return nil }
         var px: UInt32 = 0xFFFF_FFFF
@@ -758,7 +762,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     /// 3D-модель WE: части (буферы вершин и индексов, текстура), скелет с анимациями и готовая картинка слоя.
     /// Неподвижная модель рисуется заново, только когда меняется размер экрана, свет или тени.
     private final class Model3D {
-        struct Part { let verts: MTLBuffer; let index: MTLBuffer; let count: Int; let tex: String?; let translucent: Bool }
+        struct Part { let verts: MTLBuffer; let index: MTLBuffer; let count: Int; let tex: String?; let translucent: Bool; var tint = SIMD3<Float>(1, 1, 1) }
         let parts: [Part]
         let bones: [WEPuppet.Bone]
         let anims: [WEPuppet.Anim]
@@ -1272,6 +1276,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     private func shaderTexture(_ spec: String?, slot: Int, meta: [String: Any], prev: MTLTexture,
                                fbos: [String: MTLTexture]) -> (MTLTexture, Bool) {
         if let s = spec {
+            if s == "_prev" { return (prev, true) }   // «previous» в любом слоте, не только в нулевом
             if s.hasPrefix("_fbo:") { return (fbos[String(s.dropFirst(5))] ?? prev, true) }
             if s.hasPrefix("util/") { return (utilTexture(s), true) }
             if s.hasPrefix("_rt_") { return (utilTexture("util/black"), true) }
@@ -1910,7 +1915,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         rp.depthAttachment.loadAction = .clear; rp.depthAttachment.storeAction = .dontCare; rp.depthAttachment.clearDepth = 1
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return nil }
         enc.setRenderPipelineState(pipe)
-        enc.setFragmentSamplerState(gpu.sampler, index: 0)
+        enc.setFragmentSamplerState(gpu.repeatSampler, index: 0)   // у моделей UV часто выходят за 0…1 — текстура повторяется
         var u = MdlU(mvp: sceneViewProj() * model, model: model, eye: SIMD4(Self.v3(cam.eye, SIMD3(0, 0, 1)), 0), tint: SIMD4(tint, 1),
                      mat: SIMD4(Float(m.roughness), Float(m.metallic), m.lit ? 1 : 0, bindBones(enc, mz)))
         enc.setVertexBytes(&u, length: MemoryLayout<MdlU>.stride, index: 1)
@@ -1923,6 +1928,8 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
             for (i, p) in mz.parts.enumerated() where p.translucent == pass {
                 enc.setVertexBuffer(p.verts, offset: 0, index: 0)
                 enc.setFragmentTexture(texs[i], index: 0)
+                var pu = u; pu.tint = SIMD4(tint * p.tint, 1)
+                enc.setFragmentBytes(&pu, length: MemoryLayout<MdlU>.stride, index: 1)
                 enc.drawIndexedPrimitives(type: .triangle, indexCount: p.count, indexType: .uint32, indexBuffer: p.index, indexBufferOffset: 0)
             }
         }
@@ -1953,7 +1960,9 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
                 guard let vb = v.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }),
                       let ib = p.idx.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }) else { continue }
                 let tex = i < m.textures.count ? m.textures[i] : m.textures.last ?? nil
-                parts.append(.init(verts: vb, index: ib, count: p.idx.count, tex: tex, translucent: i < m.translucent.count && m.translucent[i]))
+                var part = Model3D.Part(verts: vb, index: ib, count: p.idx.count, tex: tex, translucent: i < m.translucent.count && m.translucent[i])
+                if let t = m.tints, i < t.count, t[i].count >= 3 { part.tint = SIMD3(Float(t[i][0]), Float(t[i][1]), Float(t[i][2])) }
+                parts.append(part)
             }
             let bones = mdl?.bones ?? [], anims = mdl?.anims ?? []
             DispatchQueue.main.async {

@@ -71,6 +71,7 @@ struct SceneModel: Codable, Equatable {
     var rate: Double = 1                    // скорость анимации
     var animate: Bool = true                // false — поза покоя
     var castShadow: Bool = true
+    var tints: [[Double]]? = nil            // цвет материала по частям (constantshadervalues.color)
 
     init(mdl: String) { self.mdl = mdl }
     init(from decoder: Decoder) throws {
@@ -89,5 +90,6 @@ struct SceneModel: Codable, Equatable {
         rate = try c.decodeIfPresent(Double.self, forKey: .rate) ?? rate
         animate = try c.decodeIfPresent(Bool.self, forKey: .animate) ?? animate
         castShadow = try c.decodeIfPresent(Bool.self, forKey: .castShadow) ?? castShadow
+        tints = try c.decodeIfPresent([[Double]].self, forKey: .tints)
     }
 }

@@ -20,7 +20,15 @@ enum RenderTest {
         Paths.ensure()
         RuntimeFiles.install()
         let library = LibraryStore()
-        let items = prefixes.compactMap { p in library.items.first { $0.id.uppercased().hasPrefix(p) } }
+        // Вместо id можно дать путь к папке сцены LiveWall (тесты импорта): библиотека не трогается
+        let raw = (env["LW_RENDER_TEST"] ?? "").split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }
+        let items: [WallpaperItem] = zip(raw, prefixes).compactMap { r, p in
+            if r.hasPrefix("/") {
+                let u = URL(fileURLWithPath: r)
+                return WallpaperItem(id: u.lastPathComponent, title: u.lastPathComponent, type: .scene, folder: u.path, entry: "scene.json")
+            }
+            return library.items.first { $0.id.uppercased().hasPrefix(p) }
+        }
         // Окно на уровне рабочего стола, как у настоящих обоев: в невидимом окне WebKit
         // почти останавливает страницу, и замер нагрузки был бы нечестным
         let frame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1470, height: 956)
@@ -53,7 +61,7 @@ enum RenderTest {
             MainActor.assumeIsolated {
                 r.snapshot { img in
                     MainActor.assumeIsolated {
-                        let name = "\(item.id.prefix(8))-\(engine).jpg"
+                        let name = "\(item.id.count == 36 ? String(item.id.prefix(8)) : item.id)-\(engine).jpg"
                         if let img, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
                            let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85]) {
                             try? jpg.write(to: out.appendingPathComponent(name))

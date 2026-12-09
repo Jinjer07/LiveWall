@@ -23,6 +23,21 @@ enum WEPuppet {
     /// MDLV00xx: путь материала, вершины (позиция, 4 индекса костей, 4 веса, UV), индексы u16,
     /// затем MDLS (кости: имя, флаги, родитель, матрица 4×4, JSON) и MDLA (анимации по кадрам).
     static func parse(_ d: Data) -> Mesh? {
+        // Общий разбор .mdl по флагам вершин (нормали, касательные, кости, uv — в любом сочетании, v13…v23).
+        // Новые персонажи хранят в вершине нормаль и касательную (80 байт), старый разбор ниже их не понимал.
+        if let m3 = WEMesh3D.parse(d), let p = m3.parts.first, !p.idx.isEmpty, p.idx.count % 3 == 0 {
+            var m = Mesh(pos: p.pos.map { SIMD2($0.x, $0.y) }, uv: p.uv, tris: p.idx)
+            if !p.weights.isEmpty && p.joints.count == p.pos.count && p.weights.count == p.pos.count {
+                m.joints = p.joints; m.weights = p.weights
+                m.bones = m3.bones; m.anims = m3.anims
+            }
+            return m
+        }
+        return parseLegacy(d)
+    }
+
+    /// Прежний разбор: вершины 52 байта (с костями) или 20 байт (MDLV0013), поиск начала вершин перебором.
+    static func parseLegacy(_ d: Data) -> Mesh? {
         let b = [UInt8](d)
         guard b.count > 64, String(bytes: b[0..<4], encoding: .ascii) == "MDLV" else { return nil }
         func u32(_ o: Int) -> Int? {

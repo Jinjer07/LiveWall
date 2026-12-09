@@ -18,6 +18,7 @@ enum WEModel3DImport {
         var m = SceneModel(mdl: String(format: "model-%02d.mdl", index))
         var notes: [String] = []
         var anyLit = false
+        var tints: [[Double]] = []
         for (k, p) in parts.enumerated() {
             let mp = p.material.hasPrefix("materials/") ? p.material : "materials/" + p.material
             let mat = src.json(mp.hasSuffix(".json") ? mp : mp + ".json")
@@ -36,12 +37,15 @@ enum WEModel3DImport {
             let combos = pass["combos"] as? [String: Any] ?? [:]
             if ((combos["LIGHTING"] as? NSNumber)?.intValue ?? 1) != 0 { anyLit = true }
             let cv = pass["constantshadervalues"] as? [String: Any] ?? [:]
+            let col = WEValue.numbers(cv["color"] ?? cv["Color"])
+            tints.append(col.count >= 3 ? Array(col.prefix(3)) : [1, 1, 1])
             if k == 0 {
                 if let r = (cv["roughness"] as? NSNumber)?.doubleValue { m.roughness = r }
                 if let r = (cv["metallic"] as? NSNumber)?.doubleValue { m.metallic = r }
             }
         }
         m.lit = anyLit
+        if tints.contains(where: { $0 != [1, 1, 1] }) { m.tints = tints }
         return Out(model: m, data: data, notes: notes)
     }
 

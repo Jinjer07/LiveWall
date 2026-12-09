@@ -654,5 +654,11 @@ LiveWall ставит стоп-кадр текущих обоев системн
 эффект «%@» смешивает с другим слоем — не переносится ||| effect “%@” blends with another layer — not carried over
 это программа для Windows (.exe) — на Mac её не запустить ||| this is a Windows program (.exe) — it can’t run on a Mac
 объект «%@» (%@) не переносится ||| object “%@” (%@) isn’t carried over
+текстура «%@» 3D-модели недоступна ||| texture “%@” of a 3D model is unavailable
+3D-модель «%@» не удалось прочитать ||| couldn't read 3D model “%@”
+эффекты 3D-модели «%@» не переносятся ||| effects on 3D model “%@” are not carried over
+источники света без 3D-моделей и карт нормалей ни на что не влияют ||| lights have no effect without 3D models or normal maps
+эффект автора «%@»: нет файлов эффекта ||| author effect “%@”: effect files are missing
+эффект автора «%@»: нет файлов шейдера ||| author effect “%@”: shader files are missing
 """#
 }

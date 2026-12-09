@@ -2,6 +2,22 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
+## [1.15.0] — 2026-12-09
+
+### Added
+- **Import test suite.** `tools/wetest/fixtures.py` generates 11 synthetic Wallpaper Engine scenes with expected results, covering every texture format, bound values, parents, effects, particles, 3D and lights, perspective, broken files, auto-size and sound. `tools/wetest/check.py` converts and renders them in an isolated home and reports mismatches, empty frames and slow frames. `tools/check_loc.py` checks that every Russian UI string has an English translation.
+- **Parent transforms.** Objects with a `parent` inherit its position, scale, rotation and visibility.
+
+### Fixed
+- Characters (puppets) in the newer `.mdl` layout, whose vertices also carry a normal and a tangent, failed to assemble ("couldn't assemble the character …"). Puppets are now parsed by the general vertex-flag reader.
+- An author effect that binds `previous` to a slot other than 0 (e.g. a custom multi-pass bloom) got a white texture there, and the whole frame turned white.
+- 3D model textures were clamped at the edges instead of repeating, so tiled surfaces looked blocky. The material's `color` tint on model parts is now applied.
+- With an auto-sized scene (`orthogonalprojection.auto`), the first image layer was positioned using the default 1920×1080 size instead of the image's.
+
+### Notes
+- Checked on 27 popular and complex Workshop wallpapers (3D, interactive, audio visualizers), downloaded only for the test and deleted afterwards.
+- Imported Workshop scenes are rebuilt automatically on the next launch.
+
 ## [1.14.0] — 2026-12-09
 
 ### Added

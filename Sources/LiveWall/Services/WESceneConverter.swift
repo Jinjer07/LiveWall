@@ -1,4 +1,5 @@
 import Foundation
+import simd
 import AppKit
 import Compression
 import ImageIO
@@ -369,7 +370,7 @@ enum WESceneConverter {
     }
 
     /// Версия конвертера. Сцены, сделанные старой версией, пересобираются из Мастерской (см. upgradeScenes).
-    static let version = 7
+    static let version = 8
 
     /// Источник файлов: scene.pkg или распакованная папка проекта.
     struct Source {
@@ -491,7 +492,7 @@ enum WESceneConverter {
         let parallaxOn = bool(general["cameraparallax"]) ?? false
         let parallaxAmount = num(general["cameraparallaxamount"]) ?? 0.5
 
-        let objects = scene["objects"] as? [[String: Any]] ?? []
+        let objects = resolveParents(scene["objects"] as? [[String: Any]] ?? [])
         var texIndex = 0
         var particleTex: [String: (file: String?, builtin: String?, frames: [[Double]]?, ratio: Double)] = [:]
         var sounds: [SceneSound] = []
@@ -777,13 +778,20 @@ enum WESceneConverter {
             let file = String(format: "layer-%02d.png", texIndex)
             images[file] = img
 
+            var resized = false
             if autoSize && doc.layers.isEmpty {
                 W = Double(img.width); H = Double(img.height)
                 doc.width = W; doc.height = H
+                resized = true
             }
             var l = SceneLayer(name: name, kind: .image)
             l.file = file
             l.x = x; l.y = y
+            // Размер сцены только что взят из этой картинки: положение считаем заново от нового размера
+            if resized {
+                l.x = (origin.count > 0 ? origin[0] : W / 2) / W
+                l.y = 1 - (origin.count > 1 ? origin[1] : H / 2) / H
+            }
             l.opacity = alpha
             if !color.isEmpty && color != [1, 1, 1] { l.tint = hex(color) }
             let dispW = (sizeV.count >= 2 && sizeV[0] > 0 ? sizeV[0] : Double(img.width)) * (scale.first ?? 1)
@@ -860,6 +868,64 @@ enum WESceneConverter {
         var seen = Set<String>()
         notes = notes.filter { seen.insert($0).inserted }
         return Result(doc: doc, images: images, animated: animated, backgroundVideo: backgroundVideo, notes: notes, files: extraFiles)
+    }
+
+    /// У объекта с `parent` положение, масштаб и поворот заданы в системе родителя (группы или другого слоя).
+    /// Переводим их в мировые, а видимость родителя переносим на детей: скрытый родитель скрывает всех потомков,
+    /// видимость по свойству обоев наследуется, если у ребёнка своей нет.
+    static func resolveParents(_ objs: [[String: Any]]) -> [[String: Any]] {
+        guard objs.contains(where: { $0["parent"] != nil }) else { return objs }
+        func idOf(_ v: Any?) -> Int? { (v as? NSNumber)?.intValue ?? (v as? String).flatMap { Int($0) } }
+        var byID: [Int: [String: Any]] = [:]
+        for o in objs { if let id = idOf(o["id"]) { byID[id] = o } }
+        func v3(_ o: [String: Any], _ k: String, _ d: Double) -> SIMD3<Double> {
+            let a = vec(o[k])
+            if a.isEmpty { return SIMD3(repeating: d) }
+            return SIMD3(a[0], a.count > 1 ? a[1] : (k == "scale" ? a[0] : d), a.count > 2 ? a[2] : d)
+        }
+        func local(_ o: [String: Any]) -> simd_double4x4 {
+            let t = v3(o, "origin", 0), r = v3(o, "angles", 0), sc = v3(o, "scale", 1)
+            var m = matrix_identity_double4x4
+            m.columns.3 = SIMD4(t, 1)
+            let q = simd_quatd(angle: r.z, axis: SIMD3(0, 0, 1)) * simd_quatd(angle: r.y, axis: SIMD3(0, 1, 0)) * simd_quatd(angle: r.x, axis: SIMD3(1, 0, 0))
+            return m * simd_double4x4(q) * simd_double4x4(diagonal: SIMD4(sc, 1))
+        }
+        struct W { var m: simd_double4x4; var hidden: Bool; var cond: Any? }
+        var memo: [Int: W] = [:]
+        func world(_ id: Int, _ depth: Int) -> W? {
+            if let w = memo[id] { return w }
+            guard depth < 32, let o = byID[id] else { return nil }
+            var w = W(m: local(o), hidden: bool(o["visible"]) == false && cond(o["visible"]) == nil,
+                      cond: cond(o["visible"]) != nil ? o["visible"] : nil)
+            if let p = idOf(o["parent"]), p != id, let pw = world(p, depth + 1) {
+                w.m = pw.m * w.m
+                w.hidden = w.hidden || pw.hidden
+                if w.cond == nil { w.cond = pw.cond }
+            }
+            memo[id] = w
+            return w
+        }
+        func setVec(_ o: inout [String: Any], _ k: String, _ v: SIMD3<Double>) {
+            let str = String(format: "%.6g %.6g %.6g", v.x, v.y, v.z)
+            if var d = o[k] as? [String: Any] { d["value"] = str; o[k] = d } else { o[k] = str }
+        }
+        return objs.map { o0 in
+            guard let p = idOf(o0["parent"]), let pw = world(p, 0) else { return o0 }
+            var o = o0
+            let m = pw.m * local(o0)
+            let c0 = SIMD3(m.columns.0.x, m.columns.0.y, m.columns.0.z), c1 = SIMD3(m.columns.1.x, m.columns.1.y, m.columns.1.z)
+            let c2 = SIMD3(m.columns.2.x, m.columns.2.y, m.columns.2.z)
+            let sc = SIMD3(simd_length(c0), simd_length(c1), simd_length(c2))
+            let r0 = c0 / max(sc.x, 1e-9), r1 = c1 / max(sc.y, 1e-9), r2 = c2 / max(sc.z, 1e-9)
+            // R = Rz·Ry·Rx: r20 = −sin y, r21 = cos y sin x, r22 = cos y cos x, r10 = sin z cos y, r00 = cos z cos y
+            let ay = asin(max(-1, min(1, -r0.z))), ax = atan2(r1.z, r2.z), az = atan2(r0.y, r0.x)
+            setVec(&o, "origin", SIMD3(m.columns.3.x, m.columns.3.y, m.columns.3.z))
+            setVec(&o, "scale", sc)
+            setVec(&o, "angles", SIMD3(ax, ay, az))
+            if pw.hidden { o["visible"] = false }
+            else if cond(o["visible"]) == nil, bool(o["visible"]) != false, let c = pw.cond { o["visible"] = c }
+            return o
+        }
     }
 
     /// Эффекты, которые не переносятся (по таблице WECompat): слой остаётся как есть, в отчёт — название.

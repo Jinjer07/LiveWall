@@ -57,7 +57,7 @@ enum WEShaderImport {
                 for b in ep["bind"] as? [[String: Any]] ?? [] {
                     guard let n = b["name"] as? String, let idx = WEValue.numbers(b["index"]).first.map({ Int($0) }), idx >= 0, idx < 16 else { continue }
                     while p.textures.count <= idx { p.textures.append(nil) }
-                    p.textures[idx] = n == "previous" ? nil : "_fbo:" + n
+                    p.textures[idx] = n == "previous" ? (idx == 0 ? nil : "_prev") : "_fbo:" + n
                 }
                 if let t = ep["target"] as? String, !t.isEmpty { p.target = t }
                 sh.passes.append(p)
