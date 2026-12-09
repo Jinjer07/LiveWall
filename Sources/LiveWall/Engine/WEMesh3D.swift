@@ -4,14 +4,22 @@ import simd
 /// 3D-модель Wallpaper Engine (.mdl, MDLV00xx): заголовок (флаги вершин, число материалов и частей),
 /// затем части: пути материалов, рамка (v17+), флаги вершин части, вершины и индексы треугольников.
 /// Вершина: позиция, [нормаль], [касательная], [4 байта], [индексы костей], [веса], [uv], [uv2].
-/// Кости и анимации (MDLS, MDLA) не читаются — модель рисуется в позе покоя.
+/// После сеток — скелет и анимации (MDLS, MDLA), тот же формат, что у персонажей.
 enum WEMesh3D {
     struct Part {
         var material: String
         var pos: [SIMD3<Float>] = []
         var nrm: [SIMD3<Float>] = []
         var uv: [SIMD2<Float>] = []
+        var joints: [SIMD4<UInt32>] = []
+        var weights: [SIMD4<Float>] = []
         var idx: [UInt32] = []
+    }
+    struct Model {
+        var parts: [Part]
+        var bones: [WEPuppet.Bone] = []
+        var anims: [WEPuppet.Anim] = []
+        var skinned: Bool { !bones.isEmpty && parts.contains { !$0.weights.isEmpty } }
     }
 
     static let fNormal: UInt32 = 0x2, fTangent: UInt32 = 0x4, fUV: UInt32 = 0x8, fUV2: UInt32 = 0x20
@@ -29,8 +37,16 @@ enum WEMesh3D {
         return s
     }
 
-    static func parse(_ d: Data) -> [Part]? {
+    static func parse(_ d: Data) -> Model? {
         let b = [UInt8](d)
+        guard let (parts, end) = meshes(b), !parts.isEmpty else { return nil }
+        var m = Model(parts: parts)
+        let sk = WEPuppet.skeleton(b, from: end)
+        if !sk.bones.isEmpty, parts.contains(where: { !$0.weights.isEmpty }) { m.bones = sk.bones; m.anims = sk.anims }
+        return m
+    }
+
+    private static func meshes(_ b: [UInt8]) -> ([Part], Int)? {
         guard b.count > 32, String(bytes: b[0..<4], encoding: .ascii) == "MDLV",
               let ver = Int(String(bytes: b[4..<8], encoding: .ascii) ?? "") else { return nil }
         var p = 9
@@ -51,7 +67,7 @@ enum WEMesh3D {
         var parts: [Part] = []
         for _ in 0..<meshes {
             var mats: [String] = []
-            for _ in 0..<skins { guard let m = cstr() else { return parts.isEmpty ? nil : parts }; mats.append(m) }
+            for _ in 0..<skins { guard let m = cstr() else { return (parts, p) }; mats.append(m) }
             guard let flagA = u32() else { break }
             if flagA == 2 { _ = u32() }
             if ver >= 17 { p += 24 }
@@ -67,8 +83,8 @@ enum WEMesh3D {
                 if mflag & fNormal != 0 { part.nrm.append(SIMD3(f32(), f32(), f32())) } else { part.nrm.append(SIMD3(0, 0, 1)) }
                 if mflag & fTangent != 0 { p += 16 }
                 if mflag & fExtra4 != 0 { p += 4 }
-                if mflag & fBlend != 0 { p += 16 }
-                if mflag & fWeight != 0 { p += 16 }
+                if mflag & fBlend != 0 { part.joints.append(SIMD4(u32() ?? 0, u32() ?? 0, u32() ?? 0, u32() ?? 0)) }
+                if mflag & fWeight != 0 { part.weights.append(SIMD4(f32(), f32(), f32(), f32())) }
                 if mflag & (fUV | fUV2) != 0 { part.uv.append(SIMD2(f32(), f32())) } else { part.uv.append(.zero) }
                 p = start + st
             }
@@ -98,6 +114,6 @@ enum WEMesh3D {
                 if ver > 21 { break }
             }
         }
-        return parts.isEmpty ? nil : parts
+        return (parts, p)
     }
 }

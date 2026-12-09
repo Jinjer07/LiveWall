@@ -369,7 +369,7 @@ enum WESceneConverter {
     }
 
     /// Версия конвертера. Сцены, сделанные старой версией, пересобираются из Мастерской (см. upgradeScenes).
-    static let version = 6
+    static let version = 7
 
     /// Источник файлов: scene.pkg или распакованная папка проекта.
     struct Source {
@@ -560,6 +560,7 @@ enum WESceneConverter {
                 li.inner = cone(num(obj["innercone"])) ?? li.inner
                 li.outer = max(li.inner + 0.01, cone(num(obj["outercone"])) ?? li.outer)
                 li.exponent = num(obj["exponent"]) ?? num(obj["attenuation"]) ?? 1
+                li.castShadow = bool(obj["castshadow"]) ?? false
                 li.showIf = showIf
                 lights.append(li)
                 continue
@@ -579,6 +580,14 @@ enum WESceneConverter {
                 sm.scale = scale.count >= 3 ? Array(scale.prefix(3)) : [scale.first ?? 1, scale.first ?? 1, scale.first ?? 1]
                 let c = vec(obj["color"])
                 if c.count >= 3 { sm.color = Array(c.prefix(3)) }
+                // Анимация костей: первый видимый слой анимации (как у персонажей); все скрыты — поза покоя
+                if let layers = obj["animationlayers"] as? [[String: Any]], !layers.isEmpty {
+                    if let al = layers.first(where: { bool($0["visible"]) != false }) {
+                        sm.anim = (al["animation"] as? NSNumber)?.intValue
+                        sm.rate = (al["rate"] as? NSNumber)?.doubleValue ?? 1
+                    } else { sm.animate = false }
+                }
+                sm.castShadow = bool(obj["castshadow"]) ?? true
                 extraFiles[sm.mdl] = imp.data
                 var l = SceneLayer(name: name, kind: .image)
                 l.model = sm

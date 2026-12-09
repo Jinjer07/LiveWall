@@ -2,6 +2,19 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
+## [1.14.0] — 2026-12-09
+
+### Added
+- **3D model animation.** The skeleton and bone animations of `.mdl` models (the same format as puppets) are now read. The first visible animation layer of the object plays at its speed. Vertices are deformed on the GPU, up to 4 bones per vertex.
+- **Shadows.** A light with shadows enabled gets a depth map from its point of view, up to 4 lights, with soft edges. Models cast shadows on each other and on lit image layers with a normal map. Shadows of animated models move with them.
+
+### Changed
+- Lit layers are computed at on-screen resolution instead of source resolution, so shadows on stretched layers stay sharp.
+
+### Notes
+- Static models and their shadows are still drawn once. Only animated models are redrawn each frame (two animated models with two shadow-casting lights: ~0.5 ms CPU and ~4 ms GPU per frame).
+- Imported Workshop scenes are rebuilt automatically on the next launch.
+
 ## [1.13.0] — 2026-12-09
 
 ### Added

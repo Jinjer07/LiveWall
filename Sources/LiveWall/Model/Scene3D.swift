@@ -35,6 +35,7 @@ struct SceneLight: Codable, Equatable {
     var inner: Double = 0.3                // spot: углы конуса, радианы (половина)
     var outer: Double = 0.5
     var exponent: Double = 1               // степень затухания к краю радиуса
+    var castShadow: Bool = false           // отбрасывают ли 3D-модели тень от этого источника
     var showIf: SceneCond? = nil
 
     init() {}
@@ -49,6 +50,7 @@ struct SceneLight: Codable, Equatable {
         inner = try c.decodeIfPresent(Double.self, forKey: .inner) ?? inner
         outer = try c.decodeIfPresent(Double.self, forKey: .outer) ?? outer
         exponent = try c.decodeIfPresent(Double.self, forKey: .exponent) ?? exponent
+        castShadow = try c.decodeIfPresent(Bool.self, forKey: .castShadow) ?? castShadow
         showIf = try c.decodeIfPresent(SceneCond.self, forKey: .showIf)
     }
 }
@@ -65,6 +67,10 @@ struct SceneModel: Codable, Equatable {
     var lit: Bool = true                    // освещается источниками сцены
     var roughness: Double = 0.7
     var metallic: Double = 0
+    var anim: Int? = nil                    // анимация костей (id из .mdl); nil — первая, если есть
+    var rate: Double = 1                    // скорость анимации
+    var animate: Bool = true                // false — поза покоя
+    var castShadow: Bool = true
 
     init(mdl: String) { self.mdl = mdl }
     init(from decoder: Decoder) throws {
@@ -79,5 +85,9 @@ struct SceneModel: Codable, Equatable {
         lit = try c.decodeIfPresent(Bool.self, forKey: .lit) ?? lit
         roughness = try c.decodeIfPresent(Double.self, forKey: .roughness) ?? roughness
         metallic = try c.decodeIfPresent(Double.self, forKey: .metallic) ?? metallic
+        anim = try c.decodeIfPresent(Int.self, forKey: .anim)
+        rate = try c.decodeIfPresent(Double.self, forKey: .rate) ?? rate
+        animate = try c.decodeIfPresent(Bool.self, forKey: .animate) ?? animate
+        castShadow = try c.decodeIfPresent(Bool.self, forKey: .castShadow) ?? castShadow
     }
 }

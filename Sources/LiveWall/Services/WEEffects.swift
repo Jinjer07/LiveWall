@@ -79,31 +79,49 @@ enum WEPuppet {
         m.tris.removeLast(m.tris.count % 3)
         p += ib
 
+        let sk = skeleton(b, from: p)
+        m.bones = sk.bones; m.anims = sk.anims
+        return m
+    }
+
+    /// Скелет и анимации после сеток: MDLS (кости: имя, флаги, родитель, матрица 4×4, JSON) и MDLA (кадры костей).
+    /// Общий для персонажей и 3D-моделей.
+    static func skeleton(_ b: [UInt8], from p: Int) -> (bones: [Bone], anims: [Anim]) {
+        func u32(_ o: Int) -> Int? {
+            guard o >= 0, o + 4 <= b.count else { return nil }
+            return Int(UInt32(b[o]) | UInt32(b[o + 1]) << 8 | UInt32(b[o + 2]) << 16 | UInt32(b[o + 3]) << 24)
+        }
+        func f32(_ o: Int) -> Float { Float(bitPattern: UInt32(u32(o) ?? 0)) }
+        func cstr(_ o: Int) -> (String, Int)? {
+            guard o >= 0, o < b.count, let nul = b[o...].firstIndex(of: 0) else { return nil }
+            return (String(decoding: b[o..<nul], as: UTF8.self), nul + 1)
+        }
+        var bones: [Bone] = [], anims: [Anim] = []
         // Скелет
-        guard let sIdx = find("MDLS", in: b, from: p), let count = u32(sIdx + 13), count > 0, count < 4096 else { return m }
+        guard let sIdx = find("MDLS", in: b, from: p), let count = u32(sIdx + 13), count > 0, count < 4096 else { return (bones, anims) }
         var q = sIdx + 17
         for _ in 0..<count {
-            guard let (_, a) = cstr(q), let par = u32(a + 4), let ms = u32(a + 8), ms == 64, a + 12 + 64 <= b.count else { return m }
+            guard let (_, a) = cstr(q), let par = u32(a + 4), let ms = u32(a + 8), ms == 64, a + 12 + 64 <= b.count else { return (bones, anims) }
             var f = [Float](repeating: 0, count: 16)
             for k in 0..<16 { f[k] = f32(a + 12 + k * 4) }
             let mat = simd_float4x4(columns: (SIMD4(f[0], f[1], f[2], f[3]), SIMD4(f[4], f[5], f[6], f[7]),
                                               SIMD4(f[8], f[9], f[10], f[11]), SIMD4(f[12], f[13], f[14], f[15])))
             let parent = par == 0xFFFF_FFFF ? -1 : par
-            guard let (_, next) = cstr(a + 12 + 64) else { return m }
-            m.bones.append(Bone(parent: parent < m.bones.count ? parent : -1, bind: mat))
+            guard let (_, next) = cstr(a + 12 + 64) else { return (bones, anims) }
+            bones.append(Bone(parent: parent < bones.count ? parent : -1, bind: mat))
             q = next
         }
         // Анимации
-        guard let aIdx = find("MDLA", in: b, from: q), let animCount = u32(aIdx + 13), animCount > 0, animCount < 256 else { return m }
+        guard let aIdx = find("MDLA", in: b, from: q), let animCount = u32(aIdx + 13), animCount > 0, animCount < 256 else { return (bones, anims) }
         var r = aIdx + 17
         for _ in 0..<animCount {
             guard let id = u32(r), let (_, a1) = cstr(r + 8), let (_, a2) = cstr(a1), a2 + 16 <= b.count,
-                  let nb = u32(a2 + 12), nb == m.bones.count else { break }
+                  let nb = u32(a2 + 12), nb == bones.count else { break }
             let fps = f32(a2)
             var o = a2 + 16
             var frames: [[[Float]]] = []
             for _ in 0..<nb {
-                guard let bytes = u32(o + 4), bytes % 36 == 0, o + 8 + bytes <= b.count else { return m }
+                guard let bytes = u32(o + 4), bytes % 36 == 0, o + 8 + bytes <= b.count else { return (bones, anims) }
                 let k = bytes / 36
                 var fr: [[Float]] = []
                 fr.reserveCapacity(k)
@@ -111,13 +129,13 @@ enum WEPuppet {
                 frames.append(fr)
                 o += 8 + bytes
             }
-            if fps > 0, frames.allSatisfy({ !$0.isEmpty }) { m.anims.append(Anim(id: id, fps: fps, frames: frames)) }
+            if fps > 0, frames.allSatisfy({ !$0.isEmpty }) { anims.append(Anim(id: id, fps: fps, frames: frames)) }
             r = o
             // Между анимациями бывают служебные байты: ищем начало следующей по разумному id не дальше 64 байт
             while r < b.count && b[r] == 0 && r < o + 64 { r += 1 }
             if r >= b.count || r >= o + 64 { break }
         }
-        return m
+        return (bones, anims)
     }
 
     private static func find(_ tag: String, in b: [UInt8], from: Int) -> Int? {
@@ -143,6 +161,11 @@ enum WEPuppet {
 
     /// Матрицы скиннинга для момента t (секунды) — нужна, чтобы части из атласа встали на места.
     static func skin(_ m: Mesh, anim: Int?, time: Double) -> [simd_float4x4] {
+        skin(bones: m.bones, anims: m.anims, anim: anim, time: time)
+    }
+
+    static func skin(bones: [Bone], anims: [Anim], anim: Int?, time: Double) -> [simd_float4x4] {
+        let m = (bones: bones, anims: anims)
         let nb = m.bones.count
         guard nb > 0 else { return [] }
         var bindW = [simd_float4x4](repeating: matrix_identity_float4x4, count: nb)

@@ -14,7 +14,7 @@ enum WEModel3DImport {
             let cand = ["model", "mdl", "mesh"].compactMap { j[$0] as? String }.first { $0.lowercased().hasSuffix(".mdl") }
             mdlPath = cand ?? (path as NSString).deletingPathExtension + ".mdl"
         }
-        guard let data = src.data(mdlPath), let parts = WEMesh3D.parse(data) else { return nil }
+        guard let data = src.data(mdlPath), let parts = WEMesh3D.parse(data)?.parts else { return nil }
         var m = SceneModel(mdl: String(format: "model-%02d.mdl", index))
         var notes: [String] = []
         var anyLit = false

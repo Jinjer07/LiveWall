@@ -568,6 +568,7 @@ private struct QuadF { var tint: SIMD4<Float>; var wave: SIMD4<Float>; var hsbo:
 private struct PU { var res: SIMD4<Float>; var c1: SIMD4<Float>; var c2: SIMD4<Float> }
 private struct MdlU { var mvp: simd_float4x4; var model: simd_float4x4; var eye: SIMD4<Float>; var tint: SIMD4<Float>; var mat: SIMD4<Float> }
 private struct LitU { var rect: SIMD4<Float>; var mat: SIMD4<Float> }
+private struct ShadowU { var m0: simd_float4x4; var m1: simd_float4x4; var m2: simd_float4x4; var m3: simd_float4x4; var info: SIMD4<Float> }
 
 /// Общие для всех экранов объекты Metal: устройство, очередь, конвейеры.
 @MainActor
@@ -592,6 +593,8 @@ private final class MetalShared {
     private(set) var lit: MTLRenderPipelineState? = nil
     private(set) var depthOn: MTLDepthStencilState? = nil
     private(set) var depthRead: MTLDepthStencilState? = nil
+    private(set) var shadow: MTLRenderPipelineState? = nil
+    private(set) var noShadow: MTLTexture? = nil       // пустая карта теней (1×1, слой 1) — когда теней нет
 
     private init?() {
         guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { return nil }
@@ -617,6 +620,14 @@ private final class MetalShared {
             mc.sourceRGBBlendFactor = .one; mc.destinationRGBBlendFactor = .oneMinusSourceAlpha
             mc.sourceAlphaBlendFactor = .one; mc.destinationAlphaBlendFactor = .oneMinusSourceAlpha
             model = try d.makeRenderPipelineState(descriptor: md)
+            let sd0 = MTLRenderPipelineDescriptor()
+            sd0.vertexFunction = lib.makeFunction(name: "mdlShadowV")
+            sd0.depthAttachmentPixelFormat = .depth32Float
+            shadow = try d.makeRenderPipelineState(descriptor: sd0)
+            let nd = MTLTextureDescriptor()
+            nd.textureType = .type2DArray; nd.pixelFormat = .depth32Float; nd.width = 1; nd.height = 1; nd.arrayLength = 1
+            nd.usage = [.shaderRead]; nd.storageMode = .private
+            noShadow = d.makeTexture(descriptor: nd)
             let dd = MTLDepthStencilDescriptor()
             dd.depthCompareFunction = .lessEqual; dd.isDepthWriteEnabled = true
             depthOn = d.makeDepthStencilState(descriptor: dd)
@@ -744,16 +755,27 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     private var puppets: [String: Puppet] = [:]
     private var puppetLoading: Set<String> = []
 
-    /// 3D-модель WE: части (буферы вершин и индексов, текстура) и готовая картинка слоя.
-    /// Модель неподвижна, поэтому рисуется заново, только когда меняется размер экрана или свет.
+    /// 3D-модель WE: части (буферы вершин и индексов, текстура), скелет с анимациями и готовая картинка слоя.
+    /// Неподвижная модель рисуется заново, только когда меняется размер экрана, свет или тени.
     private final class Model3D {
         struct Part { let verts: MTLBuffer; let index: MTLBuffer; let count: Int; let tex: String?; let translucent: Bool }
         let parts: [Part]
+        let bones: [WEPuppet.Bone]
+        let anims: [WEPuppet.Anim]
+        let bmin: SIMD3<Float>, bmax: SIMD3<Float>      // рамка в позе покоя (координаты модели)
+        var boneBufs: [MTLBuffer] = []                  // матрицы костей, по буферу на кадр в полёте
+        var bonesNow: MTLBuffer?
         var target: MTLTexture?
         var depth: MTLTexture?
         var key = ""
-        init(parts: [Part]) { self.parts = parts }
+        init(parts: [Part], bones: [WEPuppet.Bone], anims: [WEPuppet.Anim], bmin: SIMD3<Float>, bmax: SIMD3<Float>) {
+            self.parts = parts; self.bones = bones; self.anims = anims; self.bmin = bmin; self.bmax = bmax
+        }
+        var animated: Bool { !bones.isEmpty && !anims.isEmpty }
     }
+    private var shadowTex: MTLTexture?
+    private var shadowKey = ""
+    private var shadowU = [simd_float4x4](repeating: matrix_identity_float4x4, count: 4)
     private var models: [String: Model3D] = [:]
     private var modelLoading: Set<String> = []
     private var litCache: [String: (key: String, tex: MTLTexture)] = [:]
@@ -1032,11 +1054,15 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
             guard let L = effective(L0) else { continue }      // скрытого персонажа не рисуем
             if let t = renderPuppet(L, cb: cb) { puppetTex[L.id] = t }
         }
-        // 3D-модели — в свои текстуры слоёв (готовая картинка переиспользуется, пока не меняется свет)
-        for L0 in scene.layers where L0.kind == .image && L0.model != nil {
-            guard let L = effective(L0) else { continue }
-            if let t = renderModel(L, cb: cb) { puppetTex[L.id] = t }
-        }
+        // 3D-модели — в свои текстуры слоёв (готовая картинка переиспользуется, пока не меняются поза, свет и тени)
+        let modelLayers = scene.layers.filter { $0.kind == .image && $0.model != nil }.compactMap { effective($0) }
+        if !modelLayers.isEmpty {
+            let pose = updateSkins(modelLayers)
+            renderShadows(modelLayers, pose: pose, cb: cb)
+            for L in modelLayers {
+                if let t = renderModel(L, pose: pose, cb: cb) { puppetTex[L.id] = t }
+            }
+        } else { shadowKey = "" }
         // Слои с картой нормалей под светом сцены
         var litOut: [String: Tex] = [:]
         for L0 in scene.layers where L0.kind == .image && L0.normalMap != nil && L0.shaders == nil {
@@ -1682,28 +1708,172 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     // MARK: 3D-модели и свет
 
     /// Источники света сцены для шейдера: рассеянный свет, число источников и до 8 источников по 4 строки.
-    private func lightBuffer() -> (buf: [SIMD4<Float>], key: String) {
+    /// Первые 4 источника с тенью получают слой карты теней (misc.z), остальные — −1.
+    private func lightBuffer() -> (buf: [SIMD4<Float>], key: String, shadowed: [SceneLight]) {
         let amb = scene.ambientColor ?? [0.2, 0.2, 0.2]
         var b: [SIMD4<Float>] = [SIMD4(Float(amb.first ?? 0.2), Float(amb.count > 1 ? amb[1] : 0.2), Float(amb.count > 2 ? amb[2] : 0.2),
                                        scene.camera?.ortho == false ? 0 : 1), .zero]
         var n = 0, key = "\(amb)"
-        func v3(_ a: [Double], _ d: SIMD3<Float>) -> SIMD3<Float> { a.count >= 3 ? SIMD3(Float(a[0]), Float(a[1]), Float(a[2])) : d }
+        var shadowed: [SceneLight] = []
+        let anyModel = scene.layers.contains { $0.model?.castShadow == true }
         for li in scene.lights ?? [] where n < 8 {
             if let c = li.showIf, !condOK(c) { continue }
             let type: Float = li.kind == "directional" ? 2 : (li.kind == "spot" ? 1 : 0)
-            let col = v3(li.color, SIMD3(1, 1, 1)) * Float(li.intensity)
-            b.append(SIMD4(v3(li.origin, .zero), type))
-            b.append(SIMD4(v3(li.direction, SIMD3(0, 0, -1)), Float(cos(li.inner))))
+            let col = Self.v3(li.color, SIMD3(1, 1, 1)) * Float(li.intensity)
+            var slot: Float = -1
+            if li.castShadow && anyModel && shadowed.count < 4 { slot = Float(shadowed.count); shadowed.append(li) }
+            b.append(SIMD4(Self.v3(li.origin, .zero), type))
+            b.append(SIMD4(Self.v3(li.direction, SIMD3(0, 0, -1)), Float(cos(li.inner))))
             b.append(SIMD4(col, Float(li.radius)))
-            b.append(SIMD4(Float(cos(li.outer)), Float(li.exponent), 0, 0))
+            b.append(SIMD4(Float(cos(li.outer)), Float(li.exponent), shadowKey.isEmpty ? -1 : slot, 0))
             key += "|\(n)"; n += 1
         }
         b[1] = SIMD4(Float(bitPattern: UInt32(n)), 0, 0, 0)
         while b.count < 2 + 32 { b.append(.zero) }
-        return (b, key)
+        return (b, key, shadowed)
     }
 
-    private func renderModel(_ L: SceneLayer, cb: MTLCommandBuffer) -> MTLTexture? {
+    private static func v3(_ a: [Double], _ d: SIMD3<Float>) -> SIMD3<Float> { a.count >= 3 ? SIMD3(Float(a[0]), Float(a[1]), Float(a[2])) : d }
+
+    private static func lookAt(_ eye: SIMD3<Float>, _ ctr: SIMD3<Float>, _ up0: SIMD3<Float>) -> simd_float4x4 {
+        let f = simd_normalize(ctr - eye)
+        let up = abs(simd_dot(f, simd_normalize(up0))) > 0.99 ? (abs(f.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)) : up0
+        let r = simd_normalize(simd_cross(f, up)), u = simd_cross(r, f)
+        return simd_float4x4(columns: (SIMD4(r.x, u.x, -f.x, 0), SIMD4(r.y, u.y, -f.y, 0), SIMD4(r.z, u.z, -f.z, 0),
+                                       SIMD4(-simd_dot(r, eye), -simd_dot(u, eye), simd_dot(f, eye), 1)))
+    }
+    private static func perspective(_ fovY: Float, _ aspect: Float, _ n: Float, _ f: Float) -> simd_float4x4 {
+        let ys = 1 / tan(fovY / 2), xs = ys / aspect
+        return simd_float4x4(columns: (SIMD4(xs, 0, 0, 0), SIMD4(0, ys, 0, 0), SIMD4(0, 0, f / (n - f), -1), SIMD4(0, 0, n * f / (n - f), 0)))
+    }
+    private static func orthoBox(_ r: Float, _ n: Float, _ f: Float) -> simd_float4x4 {
+        simd_float4x4(columns: (SIMD4(1 / r, 0, 0, 0), SIMD4(0, 1 / r, 0, 0), SIMD4(0, 0, -1 / (f - n), 0), SIMD4(0, 0, -n / (f - n), 1)))
+    }
+
+    /// Камера сцены: мир → экран. Ортогональная сцена — пиксели сцены (y вверх), иначе перспектива WE.
+    private func sceneViewProj() -> simd_float4x4 {
+        let cam = scene.camera ?? SceneCamera()
+        let sw = Float(scene.width), sh = Float(scene.height)
+        if cam.ortho {
+            let zr = Float(max(cam.far, 1))
+            return simd_float4x4(columns: (SIMD4(2 / sw, 0, 0, 0), SIMD4(0, 2 / sh, 0, 0), SIMD4(0, 0, -0.5 / zr, 0), SIMD4(-1, -1, 0.5, 1)))
+        }
+        let view = Self.lookAt(Self.v3(cam.eye, SIMD3(0, 0, 1)), Self.v3(cam.center, .zero), Self.v3(cam.up, SIMD3(0, 1, 0)))
+        let n = Float(max(cam.near, 0.001)), f = Float(max(cam.far, cam.near + 1))
+        return Self.perspective(Float(cam.fov) * .pi / 180, sw / sh, n, f) * view
+    }
+
+    private func modelMatrix(_ m: SceneModel) -> simd_float4x4 {
+        let o = Self.v3(m.origin, .zero), a = Self.v3(m.angles, .zero), sc = Self.v3(m.scale, SIMD3(1, 1, 1))
+        func rot(_ ang: Float, _ axis: SIMD3<Float>) -> simd_float4x4 { simd_float4x4(simd_quatf(angle: ang, axis: axis)) }
+        var t = matrix_identity_float4x4
+        t.columns.3 = SIMD4(o, 1)
+        return t * rot(a.z, SIMD3(0, 0, 1)) * rot(a.y, SIMD3(0, 1, 0)) * rot(a.x, SIMD3(1, 0, 0)) * simd_float4x4(diagonal: SIMD4(sc, 1))
+    }
+
+    /// Матрицы костей анимированных моделей на этот кадр. Возвращает «позу» для ключей кэша:
+    /// пустая строка — всё неподвижно, иначе время кадра.
+    private func updateSkins(_ layers: [SceneLayer]) -> String {
+        var moving = false
+        for L in layers {
+            guard let m = L.model, let mz = models[L.id] else { continue }
+            if !mz.bones.isEmpty {
+                let mats = WEPuppet.skin(bones: mz.bones, anims: m.animate ? mz.anims : [], anim: m.anim, time: m.animate ? time * m.rate : 0)
+                if mz.boneBufs.isEmpty {
+                    mz.boneBufs = (0..<3).compactMap { _ in gpu.device.makeBuffer(length: max(64, mats.count * 64), options: .storageModeShared) }
+                }
+                guard mz.boneBufs.count == 3 else { continue }
+                let buf = mz.boneBufs[frameIndex % 3]
+                mats.withUnsafeBytes { buf.contents().copyMemory(from: $0.baseAddress!, byteCount: min($0.count, buf.length)) }
+                mz.bonesNow = buf
+                if m.animate && mz.animated { moving = true }
+            }
+        }
+        return moving ? "\(time)" : ""
+    }
+
+    private func bindBones(_ enc: MTLRenderCommandEncoder, _ mz: Model3D) -> Float {
+        if let b = mz.bonesNow { enc.setVertexBuffer(b, offset: 0, index: 3); return Float(mz.bones.count) }
+        var z = matrix_identity_float4x4
+        enc.setVertexBytes(&z, length: 64, index: 3)
+        return 0
+    }
+
+    /// Карты теней: глубина моделей глазами каждого источника с тенью (до 4 слоёв по 1024²).
+    private func renderShadows(_ layers: [SceneLayer], pose: String, cb: MTLCommandBuffer) {
+        let lights = lightBuffer()
+        let casters = layers.filter { $0.model?.castShadow == true && models[$0.id] != nil }
+        guard !lights.shadowed.isEmpty, !casters.isEmpty, let pipe = gpu.shadow, let dOn = gpu.depthOn else { shadowKey = ""; return }
+        // Сфера, в которой все модели (поза покоя с запасом на анимацию)
+        var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude), hi = -lo
+        for L in casters {
+            guard let m = L.model, let mz = models[L.id] else { continue }
+            let mm = modelMatrix(m)
+            for k in 0..<8 {
+                let c = SIMD3<Float>(k & 1 == 0 ? mz.bmin.x : mz.bmax.x, k & 2 == 0 ? mz.bmin.y : mz.bmax.y, k & 4 == 0 ? mz.bmin.z : mz.bmax.z)
+                let w = mm * SIMD4(c, 1)
+                lo = simd_min(lo, SIMD3(w.x, w.y, w.z)); hi = simd_max(hi, SIMD3(w.x, w.y, w.z))
+            }
+        }
+        let center = (lo + hi) / 2, radius = max(1, simd_length(hi - lo) / 2 * 1.3)
+        let key = "\(lights.key)|\(pose)|\(lo)|\(hi)"
+        if key == shadowKey, shadowTex != nil { return }
+        let size = 1024
+        if shadowTex == nil || shadowTex!.arrayLength < lights.shadowed.count {
+            let td = MTLTextureDescriptor()
+            td.textureType = .type2DArray; td.pixelFormat = .depth32Float
+            td.width = size; td.height = size; td.arrayLength = max(1, lights.shadowed.count)
+            td.usage = [.renderTarget, .shaderRead]; td.storageMode = .private
+            shadowTex = gpu.device.makeTexture(descriptor: td)
+        }
+        guard let st = shadowTex else { return }
+        for (i, li) in lights.shadowed.enumerated() {
+            let origin = Self.v3(li.origin, .zero)
+            let vp: simd_float4x4
+            if li.kind == "directional" {
+                let d = simd_normalize(Self.v3(li.direction, SIMD3(0, 0, -1)))
+                vp = Self.orthoBox(radius, 0, radius * 4) * Self.lookAt(center - d * radius * 2, center, SIMD3(0, 1, 0))
+            } else {
+                let dist = simd_length(center - origin)
+                let target = li.kind == "spot" ? origin + simd_normalize(Self.v3(li.direction, SIMD3(0, 0, -1))) : center
+                var fov: Float = li.kind == "spot" ? Float(min(li.outer * 2.2, 2.9)) : (dist > radius * 1.05 ? 2 * asin(min(0.98, radius / dist)) * 1.1 : 2.8)
+                fov = max(0.1, min(fov, 2.9))
+                let near = max(1, dist - radius) * 0.5, far = dist + radius * 1.5
+                vp = Self.perspective(fov, 1, near, max(far, near + 1)) * Self.lookAt(origin, target, SIMD3(0, 1, 0))
+            }
+            shadowU[i] = vp
+            let rp = MTLRenderPassDescriptor()
+            rp.depthAttachment.texture = st; rp.depthAttachment.slice = i
+            rp.depthAttachment.loadAction = .clear; rp.depthAttachment.storeAction = .store; rp.depthAttachment.clearDepth = 1
+            rp.renderTargetWidth = size; rp.renderTargetHeight = size
+            guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
+            enc.setRenderPipelineState(pipe)
+            enc.setDepthStencilState(dOn)
+            enc.setDepthBias(2, slopeScale: 2.5, clamp: 0.01)
+            enc.setCullMode(.none)
+            for L in casters {
+                guard let m = L.model, let mz = models[L.id] else { continue }
+                let mm = modelMatrix(m)
+                var u = MdlU(mvp: vp * mm, model: mm, eye: .zero, tint: .zero, mat: SIMD4(0, 0, 0, bindBones(enc, mz)))
+                enc.setVertexBytes(&u, length: MemoryLayout<MdlU>.stride, index: 1)
+                for p in mz.parts where !p.translucent {
+                    enc.setVertexBuffer(p.verts, offset: 0, index: 0)
+                    enc.drawIndexedPrimitives(type: .triangle, indexCount: p.count, indexType: .uint32, indexBuffer: p.index, indexBufferOffset: 0)
+                }
+            }
+            enc.endEncoding()
+        }
+        shadowKey = key
+    }
+
+    /// Параметры теней для шейдера: матрицы источников, размер карты, смещение глубины.
+    private func bindShadows(_ enc: MTLRenderCommandEncoder) {
+        var S = ShadowU(m0: shadowU[0], m1: shadowU[1], m2: shadowU[2], m3: shadowU[3], info: SIMD4(1024, 0.0015, 0, 0))
+        enc.setFragmentBytes(&S, length: MemoryLayout<ShadowU>.stride, index: 3)
+        enc.setFragmentTexture(shadowKey.isEmpty ? gpu.noShadow : shadowTex, index: 4)
+    }
+
+    private func renderModel(_ L: SceneLayer, pose: String, cb: MTLCommandBuffer) -> MTLTexture? {
         guard let m = L.model, let pipe = gpu.model, let dOn = gpu.depthOn, let dRead = gpu.depthRead else { return nil }
         guard let mz = models[L.id] else { loadModel(L.id, m.mdl); return nil }
         let sw = scene.width, sh = scene.height
@@ -1717,7 +1887,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
             if let t = texture(f) { return t.t }
             texReady = false; return gpu.white
         }
-        let key = "\(tw)x\(th)|\(lights.key)|\(L.opacity)|\(L.tint)"
+        let key = "\(tw)x\(th)|\(lights.key)|\(L.opacity)|\(L.tint)|\(pose)|\(shadowKey)"
         if mz.key == key, let t = mz.target { return t }
         if mz.target?.width != tw || mz.target?.height != th {
             let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: tw, height: th, mipmapped: false)
@@ -1728,33 +1898,9 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
             mz.depth = gpu.device.makeTexture(descriptor: dd)
         }
         guard let target = mz.target, let depth = mz.depth else { return nil }
-        // Мир → экран: ортогональная сцена — пиксели сцены (y вверх), иначе камера WE с перспективой
         let cam = scene.camera ?? SceneCamera()
-        func v3(_ a: [Double], _ d: SIMD3<Float>) -> SIMD3<Float> { a.count >= 3 ? SIMD3(Float(a[0]), Float(a[1]), Float(a[2])) : d }
-        let viewProj: simd_float4x4
-        if cam.ortho {
-            let zr = Float(max(cam.far, 1))
-            viewProj = simd_float4x4(columns: (SIMD4(2 / Float(sw), 0, 0, 0), SIMD4(0, 2 / Float(sh), 0, 0),
-                                               SIMD4(0, 0, -0.5 / zr, 0), SIMD4(-1, -1, 0.5, 1)))
-        } else {
-            let eye = v3(cam.eye, SIMD3(0, 0, 1)), ctr = v3(cam.center, .zero), up = v3(cam.up, SIMD3(0, 1, 0))
-            let f = simd_normalize(ctr - eye), r = simd_normalize(simd_cross(f, up)), u = simd_cross(r, f)
-            let view = simd_float4x4(columns: (SIMD4(r.x, u.x, -f.x, 0), SIMD4(r.y, u.y, -f.y, 0), SIMD4(r.z, u.z, -f.z, 0),
-                                               SIMD4(-simd_dot(r, eye), -simd_dot(u, eye), simd_dot(f, eye), 1)))
-            let n = Float(max(cam.near, 0.001)), fr = Float(max(cam.far, cam.near + 1))
-            let ys = 1 / tan(Float(cam.fov) * .pi / 360), xs = ys / Float(sw / sh)
-            let proj = simd_float4x4(columns: (SIMD4(xs, 0, 0, 0), SIMD4(0, ys, 0, 0), SIMD4(0, 0, fr / (n - fr), -1), SIMD4(0, 0, n * fr / (n - fr), 0)))
-            viewProj = proj * view
-        }
-        let o = v3(m.origin, .zero), a = v3(m.angles, .zero), sc = v3(m.scale, SIMD3(1, 1, 1))
-        func rot(_ ang: Float, _ axis: SIMD3<Float>) -> simd_float4x4 { simd_float4x4(simd_quatf(angle: ang, axis: axis)) }
-        var model = matrix_identity_float4x4
-        model.columns.3 = SIMD4(o, 1)
-        model = model * rot(a.z, SIMD3(0, 0, 1)) * rot(a.y, SIMD3(0, 1, 0)) * rot(a.x, SIMD3(1, 0, 0))
-        model = model * simd_float4x4(diagonal: SIMD4(sc, 1))
-        let tint = v3(m.color, SIMD3(1, 1, 1)) * { let h = Self.hex(L.tint); return SIMD3(h.x, h.y, h.z) }()
-        var u = MdlU(mvp: viewProj * model, model: model, eye: SIMD4(v3(cam.eye, SIMD3(0, 0, 1)), 0), tint: SIMD4(tint, 1),
-                     mat: SIMD4(Float(m.roughness), Float(m.metallic), m.lit ? 1 : 0, 0))
+        let model = modelMatrix(m)
+        let tint = Self.v3(m.color, SIMD3(1, 1, 1)) * { let h = Self.hex(L.tint); return SIMD3(h.x, h.y, h.z) }()
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = target
         rp.colorAttachments[0].loadAction = .clear
@@ -1765,9 +1911,12 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return nil }
         enc.setRenderPipelineState(pipe)
         enc.setFragmentSamplerState(gpu.sampler, index: 0)
+        var u = MdlU(mvp: sceneViewProj() * model, model: model, eye: SIMD4(Self.v3(cam.eye, SIMD3(0, 0, 1)), 0), tint: SIMD4(tint, 1),
+                     mat: SIMD4(Float(m.roughness), Float(m.metallic), m.lit ? 1 : 0, bindBones(enc, mz)))
         enc.setVertexBytes(&u, length: MemoryLayout<MdlU>.stride, index: 1)
         enc.setFragmentBytes(&u, length: MemoryLayout<MdlU>.stride, index: 1)
         lights.buf.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 2) }
+        bindShadows(enc)
         // Сначала непрозрачные части с записью глубины, потом полупрозрачные поверх
         for pass in [false, true] {
             enc.setDepthStencilState(pass ? dRead : dOn)
@@ -1788,21 +1937,31 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         let url = base.appendingPathComponent(file), device = gpu.device
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var parts: [Model3D.Part] = []
-            for (i, p) in ((try? Data(contentsOf: url)).flatMap { WEMesh3D.parse($0) } ?? []).enumerated() where !p.idx.isEmpty {
+            let mdl = (try? Data(contentsOf: url)).flatMap { WEMesh3D.parse($0) }
+            var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude), hi = -lo
+            for (i, p) in (mdl?.parts ?? []).enumerated() where !p.idx.isEmpty {
                 var v: [SIMD4<Float>] = []
-                v.reserveCapacity(p.pos.count * 2)
-                for j in 0..<p.pos.count { v.append(SIMD4(p.pos[j], p.uv[j].x)); v.append(SIMD4(p.nrm[j], p.uv[j].y)) }
+                v.reserveCapacity(p.pos.count * 4)
+                let skinned = mdl?.skinned == true
+                for j in 0..<p.pos.count {
+                    v.append(SIMD4(p.pos[j], p.uv[j].x)); v.append(SIMD4(p.nrm[j], p.uv[j].y))
+                    let jt = skinned && j < p.joints.count ? p.joints[j] : .zero
+                    v.append(SIMD4(Float(bitPattern: jt.x), Float(bitPattern: jt.y), Float(bitPattern: jt.z), Float(bitPattern: jt.w)))
+                    v.append(skinned && j < p.weights.count ? p.weights[j] : .zero)
+                    lo = simd_min(lo, p.pos[j]); hi = simd_max(hi, p.pos[j])
+                }
                 guard let vb = v.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }),
                       let ib = p.idx.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }) else { continue }
                 let tex = i < m.textures.count ? m.textures[i] : m.textures.last ?? nil
                 parts.append(.init(verts: vb, index: ib, count: p.idx.count, tex: tex, translucent: i < m.translucent.count && m.translucent[i]))
             }
+            let bones = mdl?.bones ?? [], anims = mdl?.anims ?? []
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.modelLoading.remove(id)
                     if parts.isEmpty { self.failed.insert(file); return }
-                    self.models[id] = Model3D(parts: parts)
+                    self.models[id] = Model3D(parts: parts, bones: bones, anims: anims, bmin: lo, bmax: hi)
                     self.needFrames = max(self.needFrames, 2)
                     if self.paused { self.scheduleNext(immediate: true) }
                 }
@@ -1815,11 +1974,15 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         guard let nf = L.normalMap, let pipe = gpu.lit, !(scene.lights ?? []).isEmpty || scene.ambientColor != nil else { return nil }
         guard let nt = texture(nf) else { return nil }
         let lights = lightBuffer()
-        let key = "\(t.w)x\(t.h)|\(lights.key)|\(L.x),\(L.y),\(L.scale)"
+        let key = "\(t.w)x\(t.h)|\(lights.key)|\(L.x),\(L.y),\(L.scale)|\(shadowKey)"
         if let c = litCache[L.id], c.key == key { return Tex(t: c.tex, w: t.w, h: t.h) }
-        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: t.t.width, height: t.t.height, mipmapped: false)
+        // Размер — как на экране (не меньше исходной картинки): иначе тени моделей на растянутом слое крупнозернистые
+        let onScreen = Double(S * DPR) * L.scale
+        let k = max(1, min(onScreen, 2560 / Double(max(t.w, t.h))))
+        let ow0 = max(1, Int(Double(t.t.width) * k)), oh0 = max(1, Int(Double(t.t.height) * k))
+        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: ow0, height: oh0, mipmapped: false)
         td.usage = [.renderTarget, .shaderRead]; td.storageMode = .private
-        guard let out = litCache[L.id]?.tex.width == t.t.width && litCache[L.id]?.tex.height == t.t.height ? litCache[L.id]!.tex : gpu.device.makeTexture(descriptor: td) else { return nil }
+        guard let out = litCache[L.id]?.tex.width == ow0 && litCache[L.id]?.tex.height == oh0 ? litCache[L.id]!.tex : gpu.device.makeTexture(descriptor: td) else { return nil }
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = out
         rp.colorAttachments[0].loadAction = .dontCare
@@ -1836,6 +1999,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         lights.buf.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 2) }
         enc.setFragmentTexture(t.t, index: 0)
         enc.setFragmentTexture(nt.t, index: 1)
+        bindShadows(enc)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         enc.endEncoding()
         litCache[L.id] = (key, out)
