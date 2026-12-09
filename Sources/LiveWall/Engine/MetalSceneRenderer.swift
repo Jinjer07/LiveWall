@@ -46,8 +46,7 @@ float3 hsv2rgb(float3 c) {
 
 float4 finish(float3 rgb, float alpha, constant QuadF& u, float2 uv);
 
-fragment float4 quadF(QOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler sm [[sampler(0)]],
-                      constant QuadF& u [[buffer(0)]]) {
+float4 quadBody(QOut in, texture2d<float> tex, sampler sm, constant QuadF& u) {
     float2 uv = in.uv;
     if (u.wave.x > 0.0) {
         if (u.wave.w > 0.5) uv.x += sin(uv.y * u.wave.y * 6.2831 + u.misc.x * u.wave.z) * u.wave.x * 0.02;
@@ -85,37 +84,159 @@ float4 finish(float3 rgb, float alpha, constant QuadF& u, float2 uv) {
     return float4(rgb * a, a);
 }
 
-// MARK: эффекты Wallpaper Engine с масками (см. WEEffects): формулы из шейдеров WE
-struct FXE { float4 a; float4 b; float4 c; float4 m; };   // m.x — тип, m.y — есть маска
-struct FXU { float4 info; FXE e[12]; };                     // info.x — число эффектов, info.y — время
+// MARK: эффекты Wallpaper Engine (см. WEEffects): формулы из шейдеров WE, все в одном проходе.
+// Эффекты, меняющие координаты, применяются с конца (как вложенные проходы WE: последний проход
+// читает результат предыдущего), цветовые — по порядку после выборки.
+struct FXE { float4 a; float4 b; float4 c; float4 d; float4 m; };   // m.x — тип, m.y — есть маска
+struct FXU { float4 info; float4 info2; FXE e[12]; };    // info: число, время; info2: курсор xy, звук
 
 constant float TAU = 6.2831853;
+constant float PI = 3.14159265;
 float ss(float a, float b, float x) { float t = clamp((x - a) / (b - a), 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
 float hash21(float2 p) { p = fract(p * float2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
 float vnoise(float2 p) {
     float2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
     return mix(mix(hash21(i), hash21(i + float2(1, 0)), f.x), mix(hash21(i + float2(0, 1)), hash21(i + float2(1, 1)), f.x), f.y);
 }
+float fbm(float2 p) { return vnoise(p) * 0.5 + vnoise(p * 2.03 + 17.1) * 0.3 + vnoise(p * 4.01 + 3.7) * 0.2; }
 float2 rot2(float2 v, float r) { float c = cos(r), s = sin(r); return float2(v.x * c - v.y * s, v.x * s + v.y * c); }
 float4 straightSample(texture2d<float> tex, sampler sm, float2 uv) {
     float4 c = tex.sample(sm, uv);
     return float4(c.a > 0.0001 ? c.rgb / c.a : float3(0.0), c.a);
 }
+float4 straightLod(texture2d<float> tex, sampler sm, float2 uv, float lod) {
+    float4 c = tex.sample(sm, uv, level(lod));
+    return float4(c.a > 0.0001 ? c.rgb / c.a : float3(0.0), c.a);
+}
+float lum(float3 c) { return dot(c, float3(0.11, 0.59, 0.3)); }
 
-fragment float4 fxF(QOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler sm [[sampler(0)]],
-                    constant QuadF& u [[buffer(0)]], constant FXU& fx [[buffer(1)]],
-                    array<texture2d<float>, 12> masks [[texture(1)]]) {
-    float2 uv0 = in.uv, d = float2(0.0);
+// Режимы смешивания WE (common_blending.h, BLENDMODE 0…32)
+float3 rgb2hsl(float3 c) {
+    float mn = min(min(c.r, c.g), c.b), mx = max(max(c.r, c.g), c.b), d = mx - mn;
+    float3 h = float3(0.0, 0.0, (mx + mn) * 0.5);
+    if (d > 0.0) {
+        h.y = h.z < 0.5 ? d / (mx + mn) : d / (2.0 - mx - mn);
+        float3 dd = (((mx - c) / 6.0) + d * 0.5) / d;
+        if (c.r == mx) h.x = dd.b - dd.g; else if (c.g == mx) h.x = 1.0 / 3.0 + dd.r - dd.b; else h.x = 2.0 / 3.0 + dd.g - dd.r;
+        h.x = fract(h.x + 1.0);
+    }
+    return h;
+}
+float hue2rgb(float f1, float f2, float h) {
+    h = h < 0.0 ? h + 1.0 : (h > 1.0 ? h - 1.0 : h);
+    if (6.0 * h < 1.0) return f1 + (f2 - f1) * 6.0 * h;
+    if (2.0 * h < 1.0) return f2;
+    if (3.0 * h < 2.0) return f1 + (f2 - f1) * (2.0 / 3.0 - h) * 6.0;
+    return f1;
+}
+float3 hsl2rgb(float3 h) {
+    if (h.y == 0.0) return float3(h.z);
+    float f2 = h.z < 0.5 ? h.z * (1.0 + h.y) : (h.z + h.y) - h.y * h.z, f1 = 2.0 * h.z - f2;
+    return float3(hue2rgb(f1, f2, h.x + 1.0 / 3.0), hue2rgb(f1, f2, h.x), hue2rgb(f1, f2, h.x - 1.0 / 3.0));
+}
+float burnF(float a, float b) { return b == 0.0 ? b : max(1.0 - (1.0 - a) / b, 0.0); }
+float dodgeF(float a, float b) { return b == 1.0 ? b : min(a / (1.0 - b), 1.0); }
+float reflectF(float a, float b) { return b == 1.0 ? b : min(a * a / (1.0 - b), 1.0); }
+float overlayF(float a, float b) { return a < 0.5 ? 2.0 * a * b : 1.0 - 2.0 * (1.0 - a) * (1.0 - b); }
+float vividF(float a, float b) { return b < 0.5 ? burnF(a, 2.0 * b) : dodgeF(a, 2.0 * (b - 0.5)); }
+float blendF(int m, float a, float b) {
+    switch (m) {
+    case 3: return burnF(a, b);
+    case 8: return dodgeF(a, b);
+    case 11: return overlayF(a, b);
+    case 12: return b < 0.5 ? 2.0 * a * b + a * a * (1.0 - 2.0 * b) : sqrt(a) * (2.0 * b - 1.0) + 2.0 * a * (1.0 - b);
+    case 13: return overlayF(b, a);
+    case 14: return vividF(a, b);
+    case 15: return b < 0.5 ? max(a + 2.0 * b - 1.0, 0.0) : a + 2.0 * (b - 0.5);
+    case 16: return b < 0.5 ? min(a, 2.0 * b) : max(a, 2.0 * (b - 0.5));
+    case 17: return vividF(a, b) < 0.5 ? 0.0 : 1.0;
+    case 21: return reflectF(a, b);
+    case 22: return reflectF(b, a);
+    default: return b;
+    }
+}
+float3 weBlend(int m, float3 A, float3 B, float o) {
+    switch (m) {
+    case 1: return mix(A, min(A, B), o);
+    case 2: return mix(A, A * B, o);
+    case 4: case 20: return mix(A, max(A + B - 1.0, 0.0), o);
+    case 5: return min(A, B);
+    case 6: return mix(A, max(A, B), o);
+    case 7: return mix(A, 1.0 - (1.0 - A) * (1.0 - B), o);
+    case 9: return mix(A, min(A + B, 1.0), o);
+    case 10: return max(A, B);
+    case 18: return mix(A, abs(A - B), o);
+    case 19: return mix(A, A + B - 2.0 * A * B, o);
+    case 23: return mix(A, min(A, B) - max(A, B) + 1.0, o);
+    case 24: return mix(A, (A + B) * 0.5, o);
+    case 25: return mix(A, 1.0 - abs(1.0 - A - B), o);
+    case 26: { float3 h = rgb2hsl(A); return mix(A, hsl2rgb(float3(rgb2hsl(B).x, h.y, h.z)), o); }
+    case 27: { float3 h = rgb2hsl(A); return mix(A, hsl2rgb(float3(h.x, rgb2hsl(B).y, h.z)), o); }
+    case 28: { float3 h = rgb2hsl(B); return mix(A, hsl2rgb(float3(h.x, h.y, rgb2hsl(A).z)), o); }
+    case 29: { float3 h = rgb2hsl(A); return mix(A, hsl2rgb(float3(h.x, h.y, rgb2hsl(B).z)), o); }
+    case 30: return mix(A, max(A.r, max(A.g, A.b)) * B, o);
+    case 31: return A + B * o;
+    case 32: return mix(A, A + A * B, o);
+    case 3: case 8: case 11: case 12: case 13: case 14: case 15: case 16: case 17: case 21: case 22:
+        return mix(A, float3(blendF(m, A.r, B.r), blendF(m, A.g, B.g), blendF(m, A.b, B.b)), o);
+    default: return mix(A, B, o);
+    }
+}
+
+// Лучи shine/godrays: яркие (выше порога) места слоя, растянутые вдоль направления
+float4 gatherRays(texture2d<float> tex, texture2d<float> mk, sampler sm, float2 uv, float2 dir, float len,
+                  float thr, int N, bool hasMask, float noiseAmt, float noiseScale, float noiseT, float noiseSmooth) {
+    float4 acc = float4(0.0);
+    float dist = length(dir);
+    if (dist < 1e-5) return acc;
+    dir /= dist; dist *= len;
+    float2 tc = uv + dir * dist;
+    float drop = float(N - 1);
+    float2 stepv = dir * dist / drop;
+    for (int i = 0; i < N; i++) {
+        float4 s = tex.sample(sm, tc, level(1.5));       // премультиплицированный цвет
+        float m = hasMask ? mk.sample(sm, tc).r : 1.0;
+        float4 v = float4(s.rgb, 1.0) * m * step(thr, lum(s.rgb));
+        if (noiseAmt > 0.0) {
+            float nz = vnoise((tc + noiseT) * noiseScale * 4.0)
+                     * vnoise((float2(tc.y, -tc.x) * 0.633 + float2(-noiseT, noiseT) * 0.5) * noiseScale * 4.0);
+            float ns = mix(s.a, s.a * nz, noiseAmt);
+            v.a *= noiseSmooth > 0.0 ? ss(0.5 - noiseSmooth, 0.5 + noiseSmooth, ns) : ns;
+        }
+        acc += v * (float(i) / drop);
+        tc -= stepv;
+    }
+    return acc;
+}
+
+float caustic(float2 p, float t) {
+    float2 i = p; float c = 1.0, inten = 0.005;
+    for (int n = 0; n < 4; n++) {
+        float tt = t * (1.0 - 3.5 / float(n + 1));
+        i = p + float2(cos(tt - i.x) + sin(tt + i.y), sin(tt - i.y) + cos(tt + i.x));
+        c += 1.0 / length(float2(p.x / (sin(i.x + tt) / inten), p.y / (cos(i.y + tt) / inten)));
+    }
+    c /= 4.0; c = 1.17 - pow(c, 1.4);
+    return pow(abs(c), 8.0);
+}
+
+float4 fxBody(QOut in, texture2d<float> tex, sampler sm, constant QuadF& u, constant FXU& fx,
+             array<texture2d<float>, 12> masks) {
     float t = fx.info.y, alphaMul = 1.0;
     int n = int(fx.info.x + 0.5);
+    float2 uv = in.uv, uvk[12];
+    float2 texel = u.texel.xy;
     bool flowOn = false; float2 flowV = float2(0.0); float flowSpeed = 0.0, flowPhase = 0.0, flowAmt = 0.0;
-    for (int i = 0; i < n; i++) {
+    // 1. Координаты — с последнего эффекта к первому
+    for (int i = n - 1; i >= 0; i--) {
+        uvk[i] = uv;
         FXE e = fx.e[i];
         int ty = int(e.m.x + 0.5);
-        float4 mk = e.m.y > 0.5 ? masks[i].sample(sm, uv0) : float4(1.0, 0.5, 1.0, 0.0);
+        bool hm = e.m.y > 0.5;
+        float4 mk = hm ? masks[i].sample(sm, uv) : float4(1.0, 0.5, 1.0, 0.0);
         if (ty == 1) {            // waterwaves
-            float dist = t * e.a.w + dot(uv0, e.a.xy) * e.a.z + (e.b.y > 0.5 ? mk.a * TAU : 0.0);
-            d += sin(dist) * float2(e.a.y, -e.a.x) * e.b.x * mk.r;
+            float dist = t * e.a.w + dot(uv, e.a.xy) * e.a.z + (e.b.y > 0.5 ? mk.a * TAU : 0.0);
+            uv += sin(dist) * float2(e.a.y, -e.a.x) * e.b.x * mk.r;
         } else if (ty == 2) {     // shake
             float2 fl = (mk.rg - 0.498) * 2.0;
             float ph = e.c.x > 0.5 ? mk.a * TAU : 0.0, off;
@@ -133,35 +254,35 @@ fragment float4 fxF(QOut in [[stage_in]], texture2d<float> tex [[texture(0)]], s
             off = saturate((off - e.a.z) * e.a.w);
             int dm = int(e.b.z + 0.5);
             if (dm == 0) off = off * 2.0 - 1.0; else if (dm == 2) off = off - 1.0;
-            d += off * e.a.y * fl * mk.b;
+            uv += off * e.a.y * fl * mk.b;
         } else if (ty == 3) {     // foliagesway
             float amp = e.a.w * mk.r;
-            float nz = vnoise(uv0 * e.b.x * 256.0);
-            float2 pr = rot2(uv0, e.b.w);
+            float nz = vnoise(uv * e.b.x * 256.0);
+            float2 pr = rot2(uv, e.b.w);
             float phase = (nz * TAU + pr.x * 10.0 + pr.y * 5.0) * e.a.z;
             float4 s4 = sin(phase + e.a.x * t * float4(1.0, -0.16161616, 0.0083333, -0.00019841));
             float4 c4 = sin(0.4 + phase + e.a.x * t * float4(-0.5, 0.041666666, -0.0013888889, 0.000024801587));
             s4 = pow(abs(s4), float4(e.a.y)) * sign(s4);
             c4 = pow(abs(c4), float4(e.a.y)) * sign(c4);
-            d += float2(e.b.y * dot(s4, float4(amp)), e.b.z * dot(c4, float4(amp)));
+            uv += float2(e.b.y * dot(s4, float4(amp)), e.b.z * dot(c4, float4(amp)));
         } else if (ty == 4) {     // waterflow
             float2 fl = (mk.rg - 0.498) * 2.0;
             flowOn = true; flowV = fl * e.a.y * 0.1; flowSpeed = e.a.x; flowPhase = mk.b; flowAmt = saturate(length(fl));
         } else if (ty == 5) {     // waterripple
             float2 sc = e.a.yz * t;
-            float4 rc = float4(uv0 + t * e.a.x + sc, uv0 * 1.333 - t * e.a.x + sc) * e.a.w;
+            float4 rc = float4(uv + t * e.a.x + sc, uv * 1.333 - t * e.a.x + sc) * e.a.w;
             rc.xz *= e.b.y; rc.yw *= e.b.z;
             float2 n1 = float2(sin(rc.x * TAU + cos(rc.y * TAU * 1.3)), cos(rc.y * TAU + sin(rc.x * TAU * 0.7))) * 0.5;
             float2 n2 = float2(sin(rc.z * TAU * 1.1 - cos(rc.w * TAU * 0.9)), cos(rc.w * TAU * 1.2 - sin(rc.z * TAU * 0.8))) * 0.5;
-            d += normalize(float3(n1 + n2, 1.0)).xy * e.b.x * mk.r;
+            uv += normalize(float3(n1 + n2, 1.0)).xy * e.b.x * mk.r;
         } else if (ty == 6) {     // spin
-            float2 q = uv0 - e.a.xy; q.x *= e.b.y;
+            float2 q = uv - e.a.xy; q.x *= e.b.y;
             float msk = ss(e.a.z + e.a.w + 0.00001, e.a.z - e.a.w, length(q)) * mk.r;
             float2 r = rot2(q, e.b.x * t); r.x /= e.b.y; r += e.a.xy;
-            d += (r - uv0) * msk;
+            uv += (r - uv) * msk;
         } else if (ty == 7) {     // swing
             float asp = e.c.y;
-            float2 tc = uv0, p0 = e.a.xy, p1 = e.a.zw;
+            float2 tc = uv, p0 = e.a.xy, p1 = e.a.zw;
             p0.x *= asp; p1.x *= asp; tc.x *= asp;
             float2 axis = normalize(p1 - p0), ao = float2(-axis.y, axis.x);
             float2 center = p0 + (p1 - p0) * e.b.y;
@@ -175,12 +296,69 @@ fragment float4 fxF(QOut in [[stage_in]], texture2d<float> tex [[texture(0)]], s
             msk *= ss(sz + fe, sz - fe, orth);
             msk *= e.c.z > 0.5 ? ss(sz + fe, sz - fe, -orth) : step(0.0, orth);
             tc.x /= asp;
-            d += (tc - uv0) * msk * mk.r;
-        } else if (ty == 8) {     // opacity
-            alphaMul *= e.a.x * mk.r;
+            uv += (tc - uv) * msk * mk.r;
+        } else if (ty == 10) {    // scroll
+            uv = fract((uv + e.a.xy * t) * e.a.zw);
+        } else if (ty == 11) {    // transform
+            float2 v = rot2(uv - 0.5, -e.a.x);
+            uv = (v + e.a.yz) * float2(e.a.w, e.b.x) + 0.5;
+            if (e.b.y > 0.5) uv = fract(uv);
+        } else if (ty == 12) {    // twirl
+            int fl = int(e.c.z + 0.5);
+            float2 tc = uv - e.a.xy; tc.x *= e.c.y;
+            if (fl & 1) { tc = rot2(tc, e.b.y); tc.x *= e.b.x; }
+            float feather = ss(e.a.z + e.a.w + 0.00001, e.a.z - e.a.w, length(tc));
+            float dist = (fl & 2) ? e.a.z / max(length(tc), 1e-4) : length(tc) / e.a.z;
+            float anim = sin(t * e.b.w + e.c.x * TAU) * e.b.z * dist;
+            if (e.c.w > 0.0) anim += sin(vnoise(float2(t * 0.0833, t * 0.0278) * e.d.x * 256.0) * TAU) * e.c.w * dist;
+            tc = rot2(tc, anim);
+            if (fl & 1) { tc.x /= e.b.x; tc = rot2(tc, -e.b.y); }
+            tc.x /= e.c.y; tc += e.a.xy;
+            if (fl & 4) tc = fract(tc);
+            uv = mix(uv, mix(uv, tc, feather), mk.r);
+        } else if (ty == 13) {    // skew
+            float2 o = uv;
+            uv.x -= mix(e.a.x, e.a.y, o.y);
+            uv.y += mix(e.a.z, e.a.w, o.x);
+            if (e.b.x > 0.5) uv = fract(uv);
+        } else if (ty == 14) {    // fisheye
+            float maxF = sin(0.5 * 178.0 * PI / 180.0);
+            float2 xy = (uv - e.a.zw) * 2.0 / e.a.x, r2 = uv;
+            float d = length(xy);
+            if (d < 2.0 - maxF) {
+                d = length(xy * maxF);
+                float z = sqrt(max(0.0, 1.0 - d * d)), r = atan2(d, z) / PI, phi = atan2(xy.y, xy.x);
+                r2 = float2(r * cos(phi), r * sin(phi)) * e.a.x + e.a.zw;
+            } else if (e.b.x < 0.5) alphaMul = 0.0;
+            uv = mix(uv, r2, e.a.y);
+        } else if (ty == 15) {    // iris
+            float tm = t * e.a.z + e.b.y, lo = floor(tm);
+            float2 m2 = sin(1.9 * (lo + float2(0, 1)));
+            float4 m4 = sin(2.5 * (lo + float4(0, 0, 1, 1)) + float4(1, 2, 1, 2));
+            float2 da = mix(m2.xx + m4.xy, m2.yy + m4.zw, ss(1.0 - e.a.w, 1.0, cos(fract(tm) * PI) * -0.5 + 0.5));
+            da += float2(sin(tm), cos(tm)) * e.b.x;
+            uv += da * e.a.xy * 0.001 * mk.r;
+        } else if (ty == 16) {    // cloudmotion
+            float2 nc = uv * e.a.w; nc.x *= e.b.x; nc.x += t * e.a.z;
+            float2 off = rot2(float2((fbm(nc * 4.0) * 2.0 - 1.0) * e.a.x * mk.r, 0.0), e.a.y + 1.5707963);
+            float dm = hm ? masks[i].sample(sm, uv + off).r : 1.0;
+            uv = mix(uv, uv + off, dm);
+        } else if (ty == 28) {    // perspective: обратная проекция четырёх углов (матрица посчитана заранее)
+            float3 q = float3(uv, 1.0);
+            float3 r = float3(dot(q, e.a.xyz), dot(q, float3(e.a.w, e.b.xy)), dot(q, float3(e.b.zw, e.c.x)));
+            if (r.z <= 0.0) alphaMul = 0.0;
+            uv = r.xy / r.z;
+            if (e.c.y > 0.5) uv = fract(uv);
+            else if (any(abs(uv - 0.5) > 0.5)) alphaMul = 0.0;
+        } else if (ty == 33) {    // refraction: rg — нормаль, b — маска
+            float4 nm = masks[i].sample(sm, uv * e.a.yz);
+            uv += (nm.rg * 2.0 - 1.0) * e.a.x * abs(e.a.x) * mk.b;
+        } else if (ty == 34) {    // depthparallax: g — глубина, r — маска
+            float2 ptr = (fx.info2.xy - 0.5) * float2(2.0, -2.0) * e.a.xy * -0.04 * e.a.z;
+            uv += (mk.g - e.a.w) * 2.0 * ptr * mk.r;
         }
     }
-    float2 uv = uv0 + d;
+    // 2. Выборка
     float4 c = straightSample(tex, sm, uv);
     if (flowOn) {
         float4 cyc = float4(fract(t * flowSpeed), fract(t * flowSpeed + 0.5), fract(0.25 + t * flowSpeed), fract(0.75 + t * flowSpeed));
@@ -191,14 +369,166 @@ fragment float4 fxF(QOut in [[stage_in]], texture2d<float> tex [[texture(0)]], s
         float4 f2 = mix(straightSample(tex, sm, uv + o2.xy), straightSample(tex, sm, uv + o2.zw), bl2);
         c = mix(c, mix(f1, f2, smoothstep(0.2, 0.8, flowPhase)), flowAmt);
     }
-    float3 rgb = c.rgb;
-    for (int i = 0; i < n; i++) {            // tint — после выборки
+    float3 rgb = c.rgb; float a = c.a;
+    // 3. Цвет и свет — по порядку
+    for (int i = 0; i < n; i++) {
         FXE e = fx.e[i];
-        if (int(e.m.x + 0.5) != 9) continue;
-        float mr = e.m.y > 0.5 ? masks[i].sample(sm, uv0).r : 1.0;
-        rgb = mix(rgb, e.a.rgb, saturate(e.a.w * mr));
+        int ty = int(e.m.x + 0.5);
+        if (ty < 8 || (ty > 9 && ty < 17) || ty == 28 || ty == 33 || ty == 34) continue;
+        bool hm = e.m.y > 0.5;
+        float2 p = uvk[i];
+        float4 mk = hm ? masks[i].sample(sm, p) : float4(1.0);
+        if (ty == 8) {            // opacity
+            alphaMul *= e.a.x * mk.r;
+        } else if (ty == 9) {     // tint
+            rgb = weBlend(int(e.b.x + 0.5), rgb, e.a.rgb, saturate(e.a.w * mk.r));
+        } else if (ty == 17) {    // chromaticaberration
+            int mode = int(e.a.x + 0.5), vr = int(e.a.y + 0.5);
+            float2 dl = p - e.a.zw, c0, c1;
+            if (mode == 1) {
+                float2 dir = float2(-sin(e.b.z), cos(e.b.z));
+                dir *= e.b.x * 0.01 * mix(1.0, abs(dot(dir, dl)) * 2.0, e.b.y);
+                c0 = p + dir; c1 = p - dir;
+            } else if (mode == 2) {
+                float amt = e.b.x * 0.01 * mix(0.5 / (length(dl) + 0.0001), 1.0, e.b.y);
+                c0 = e.a.zw + rot2(dl, amt); c1 = e.a.zw + rot2(dl, -amt);
+            } else {
+                dl *= e.b.x * 0.01 * mix(0.5 / (length(dl) + 0.0001), 1.0, e.b.y);
+                c0 = p + dl; c1 = p - dl;
+            }
+            float3 s0 = straightSample(tex, sm, c0).rgb, s1 = straightSample(tex, sm, c1).rgb, r = rgb;
+            if (vr == 0) { r.r = s0.r; r.b = s1.b; } else if (vr == 1) { r.g = s1.g; r.b = s0.b; } else { r.g = s0.g; r.r = s1.r; }
+            rgb = mix(rgb, r, mk.r);
+        } else if (ty == 18) {    // pulse
+            int fl = int(e.d.w + 0.5);
+            float pl = (fl & 4) ? fx.info2.z * e.a.z
+                : ss(e.a.w, e.b.x, sin(t * e.a.x + (e.a.y - 1.5707963)) * 0.5 + 0.5) * e.a.z;
+            pl += vnoise(float2(t * 0.0833333, t * 0.0277777) * e.b.y * 256.0) * e.b.z;
+            pl = pow(max(pl, 0.0), e.b.w);
+            float3 r = rgb; float ra = a;
+            if (fl & 1) r = weBlend(int(e.d.z + 0.5), rgb * e.c.xyz, rgb * float3(e.c.w, e.d.xy), pl);
+            if (fl & 2) ra *= pl;
+            rgb = max(float3(0.0), mix(rgb, r, mk.r)); a = mix(a, ra, mk.r);
+        } else if (ty == 19) {    // filmgrain
+            float tt = fract(t);
+            float2 c1 = (p + tt) * e.a.z * float2(e.b.y, 1.0) * 256.0, c2 = (p - tt * 2.5) * e.a.z * 0.52 * float2(e.b.y, 1.0) * 256.0;
+            float3 n1 = float3(hash21(floor(c1)), hash21(floor(c1) + 7.0), hash21(floor(c1) + 13.0));
+            float3 n2 = float3(hash21(floor(c2) + 3.0), hash21(floor(c2) + 11.0), hash21(floor(c2) + 5.0));
+            if (e.a.w > 0.5) { n1 = float3(lum(n1)); n2 = float3(lum(n2)); }
+            float3 nz = pow(saturate(n1 * n2), float3(e.a.y));
+            rgb = weBlend(int(e.b.x + 0.5), rgb, nz, e.a.x * mk.r);
+        } else if (ty == 20 || ty == 21) {   // shine / godrays
+            float4 acc = float4(0.0);
+            float nT = t * e.d.y;
+            if (ty == 20) {
+                int edges = clamp(int(e.c.x + 0.5), 2, 5);
+                float2 base = rot2(float2(0.0, 0.5), t * e.b.w);
+                for (int k = 0; k < 5; k++) {
+                    if (k >= edges) break;
+                    float2 d = rot2(base, e.b.z + TAU * float(k) / float(edges));
+                    d.y *= e.c.y;
+                    acc += gatherRays(tex, masks[i], sm, p, d, e.a.y, e.a.x, 8, hm, e.c.w, e.d.x, nT, 0.0);
+                }
+                acc *= 0.375;
+            } else {
+                float2 d = e.c.x > 0.5 ? rot2(float2(0.0, -0.5), e.d.z - PI) : (e.b.zw - p);
+                acc = gatherRays(tex, masks[i], sm, p, d, e.a.y, e.a.x, 16, hm, e.c.w, e.d.x, nT, e.d.w) * 0.1875;
+            }
+            float3 rays = e.a.z * acc.rgb * float3(e.a.w, e.b.x, e.b.y);
+            float ra = saturate(e.a.z * acc.a);
+            int bm = int(e.c.z + 0.5);
+            if (bm == 0) { rgb = rays; a = ra; }
+            else { rgb = weBlend(bm, a > 0.001 ? rgb : float3(0.0), rays, ra); a = saturate(a + ra); }
+        } else if (ty == 22) {    // размытие
+            float4 b;
+            if (e.a.z > 0.5) {
+                float2 d = (e.a.w == 0.0 && e.b.x == 0.0) ? float2(0.0) : (float2(e.a.w, e.b.x) - p);
+                b = float4(0.0);
+                for (int k = 0; k < 9; k++) b += straightSample(tex, sm, p + d * float(k) * 0.012 * e.a.x);
+                b /= 9.0;
+            } else {
+                float r = max(e.a.x, e.a.y) * (e.b.y > 0.5 ? 2.0 : 4.0);
+                float lod = log2(max(1.0, r));
+                float2 o = texel * r * 0.5;
+                b = (straightLod(tex, sm, p, lod) * 2.0 + straightLod(tex, sm, p + float2(o.x, 0), lod) + straightLod(tex, sm, p - float2(o.x, 0), lod)
+                     + straightLod(tex, sm, p + float2(0, o.y), lod) + straightLod(tex, sm, p - float2(0, o.y), lod)) / 6.0;
+            }
+            rgb = mix(rgb, b.rgb, mk.r); a = mix(a, b.a, mk.r);
+        } else if (ty == 23) {    // colorkey
+            float dl = dot(abs(e.a.xyz - rgb), float3(1.0));
+            float bl = ss(0.001, 0.002 + e.b.x, dl - e.a.w);
+            if (e.b.z > 0.5) bl = 1.0 - bl;
+            a *= mix(e.b.y, 1.0, bl);
+        } else if (ty == 24) {    // nitro
+            float asp = u.texel.y > 0.0 ? u.texel.y / u.texel.x : 1.0;
+            float2 q0 = p * e.b.x + t * e.a.xy, q1 = p * e.b.y + t * e.a.zw;
+            q0.x *= asp; q1.x *= asp; q1 = float2(-q1.y, q1.x);
+            float n0 = fbm(q0 * 4.0), n1 = fbm(q1 * 4.0), remap = fbm(p * 4.0);
+            float core = ss(n0, n1, 0.1 + remap * 0.8);
+            float nt = ss(e.d.y, e.d.x, n0 * n1) * ss(e.d.x, e.d.y, n0 * n1);
+            nt = core * nt * 4.0;
+            float3 col = mix(float3(e.b.z, e.b.w, e.c.x), e.c.yzw, nt);
+            rgb = max(float3(0.0), weBlend(int(e.d.w + 0.5), rgb, col, nt * e.d.z * mk.r));
+        } else if (ty == 25) {    // clouds
+            float2 q0 = (p + t * e.a.xy) * e.b.x, q1 = (p + t * e.a.zw) * e.b.y;
+            q1 = float2(-q1.y, q1.x);
+            float cb = fbm(q0 * 4.0) * fbm(q1 * 4.0);
+            float bl = ss(e.b.z, e.b.z + e.b.w, cb) * e.c.w;
+            float3 col = mix(e.d.xyz, e.c.xyz, bl);
+            rgb = weBlend(int(e.d.w + 0.5), rgb, col, bl * mk.r);
+        } else if (ty == 26) {    // shimmer
+            float2 sc = rot2(p, -e.a.x + 1.5707963) * e.a.y;
+            sc.x += e.b.z + (e.c.w > 0.5 ? e.b.x * sin(e.a.z * t) : e.a.z * t);
+            float period = e.a.y * e.a.w;
+            sc.x = saturate(fract(sc.x / period) * period);
+            float g = exp(-pow((fract(sc.x) - 0.5) * 6.0, 2.0));
+            float3 eff = weBlend(int(e.c.z + 0.5), rgb, g * float3(e.b.w, e.c.xy), 1.0);
+            rgb = mix(rgb, eff, saturate(mk.r * g * e.b.y));
+        } else if (ty == 27) {    // blend: в маске лежит сама текстура
+            float4 bt = masks[i].sample(sm, p);
+            rgb = weBlend(int(e.a.y + 0.5), rgb, bt.rgb, e.a.x * bt.a);
+        } else if (ty == 29) {    // edgedetection
+            float3 s00 = straightSample(tex, sm, p + texel * float2(-1, -1)).rgb, s10 = straightSample(tex, sm, p + texel * float2(0, -1)).rgb;
+            float3 s20 = straightSample(tex, sm, p + texel * float2(1, -1)).rgb, s01 = straightSample(tex, sm, p + texel * float2(-1, 0)).rgb;
+            float3 s21 = straightSample(tex, sm, p + texel * float2(1, 0)).rgb, s02 = straightSample(tex, sm, p + texel * float2(-1, 1)).rgb;
+            float3 s12 = straightSample(tex, sm, p + texel * float2(0, 1)).rgb, s22 = straightSample(tex, sm, p + texel * float2(1, 1)).rgb;
+            float3 gx = s20 - s00 + (s21 - s01) * 2.0 + s22 - s02, gy = s00 - s02 + (s10 - s12) * 2.0 + s20 - s22;
+            float g = abs(lum(gx)) + abs(lum(gy));
+            float3 col = mix(float3(e.a.w, e.b.x, e.b.y), e.a.xyz, min(1.0, max(0.0, g - e.b.z) * e.b.w)) * e.c.x;
+            rgb = weBlend(int(e.c.z + 0.5), rgb, col, e.c.y);
+        } else if (ty == 30) {    // vhs
+            float db = sin(t); db = sign(db) * pow(abs(max(0.00001, db)), 4.0);
+            float dx = db * e.a.z * 0.02 * ss(0.01 * e.b.x, 0.0, abs(fract(t * e.a.w) - p.y)) * e.a.y;
+            float ln = step(0.9, hash21(float2(floor(t * 30.0), floor(p.y * 200.0)))) * 0.005 * e.b.w;
+            float ch = e.a.y * e.b.z * 0.1 * hash21(floor(p * float2(80.0, 300.0)) + floor(t * 20.0)) * 0.2;
+            float2 q = p + float2((dx + ln + ch) * mk.r, 0.0);
+            float4 o = straightSample(tex, sm, q);
+            rgb = float3(o.r, straightSample(tex, sm, q + float2(0.003 * e.b.z, 0)).g, straightSample(tex, sm, q - float2(0.003 * e.b.z, 0)).b);
+            a = o.a;
+        } else if (ty == 31) {    // glitter
+            float dens = e.b.z * e.b.z, tm = t * e.b.y * dens;
+            float2 cell = floor(p * float2(e.c.x, 1.0) * 256.0 * e.a.x);
+            float nr = hash21(cell) * (1.0 - hash21(cell + 31.0));
+            float tmr = fract(nr * 100.0 + tm), gd = dens * 0.5;
+            float g = ss(0.5 - gd, 0.5, tmr) * ss(0.5 + gd, 0.5, tmr);
+            g = ss(0.5, 1.0, g); g *= g;
+            rgb = weBlend(int(e.b.w + 0.5), rgb, float3(e.a.z, e.a.w, e.b.x) * g, e.a.y * mk.r);
+        } else if (ty == 32) {    // localcontrast
+            float3 bl = straightLod(tex, sm, p, 4.0).rgb;
+            float3 dl = rgb - bl;
+            if (e.a.y > 0.5) dl = float3(lum(dl));
+            rgb = mix(rgb, rgb + dl * e.a.x, mk.r);
+        } else if (ty == 35) {    // watercaustics
+            float2 q = p; q.x *= e.d.x; q *= e.a.z * 4.0;
+            float tm = t * e.a.w + e.b.x;
+            q += float2(vnoise(q * 0.3 + tm * 0.1), vnoise(q * 0.3 - tm * 0.1)) * e.b.y;
+            float cs = saturate(caustic(q, tm * 0.5));
+            float3 col = mix(float3(e.b.z, e.b.w, e.c.x), e.c.yzw, cs) * cs * e.a.x;
+            col += e.a.y * cs * 0.3;
+            rgb = weBlend(int(e.d.y + 0.5), rgb, col, mk.r);
+        }
     }
-    return finish(rgb, c.a * alphaMul, u, in.uv);
+    return finish(rgb, a * alphaMul, u, in.uv);
 }
 
 // Персонаж WE с костями: сетка рисуется в отдельную текстуру слоя (позиции — пиксели слоя, uv — атлас)
@@ -234,6 +564,28 @@ fragment float4 partF(POut in [[stage_in]], float2 pc [[point_coord]], texture2d
     a *= in.a;
     return float4(col * a, a);
 }
+
+// Обёртки: обычные слои и слои с режимом смешивания WE (читают то, что уже нарисовано, — framebuffer fetch)
+fragment float4 quadF(QOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler sm [[sampler(0)]],
+                      constant QuadF& u [[buffer(0)]]) { return quadBody(in, tex, sm, u); }
+fragment float4 fxF(QOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler sm [[sampler(0)]],
+                    constant QuadF& u [[buffer(0)]], constant FXU& fx [[buffer(1)]],
+                    array<texture2d<float>, 12> masks [[texture(1)]]) { return fxBody(in, tex, sm, u, fx, masks); }
+float4 weMix(float4 s, float4 d, int m) {
+    if (s.a < 1e-4) return d;
+    float3 B = saturate(s.rgb / s.a);
+    float3 r = weBlend(m, d.rgb, B, 1.0);
+    return float4(mix(d.rgb, r, s.a), d.a);
+}
+fragment float4 quadFB(QOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler sm [[sampler(0)]],
+                       constant QuadF& u [[buffer(0)]], constant int4& bm [[buffer(2)]], float4 dst [[color(0)]]) {
+    return weMix(quadBody(in, tex, sm, u), dst, bm.x);
+}
+fragment float4 fxFB(QOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler sm [[sampler(0)]],
+                     constant QuadF& u [[buffer(0)]], constant FXU& fx [[buffer(1)]],
+                     array<texture2d<float>, 12> masks [[texture(1)]], constant int4& bm [[buffer(2)]], float4 dst [[color(0)]]) {
+    return weMix(fxBody(in, tex, sm, u, fx, masks), dst, bm.x);
+}
 """
 
 private struct QuadV { var a: SIMD4<Float>; var b: SIMD4<Float> }
@@ -253,6 +605,8 @@ private final class MetalShared {
     private var part: [String: MTLRenderPipelineState] = [:]
     private var fxq: [String: MTLRenderPipelineState] = [:]
     private(set) var mesh: MTLRenderPipelineState? = nil
+    private(set) var quadFB: MTLRenderPipelineState? = nil
+    private(set) var fxFB: MTLRenderPipelineState? = nil
 
     private init?() {
         guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { return nil }
@@ -265,6 +619,8 @@ private final class MetalShared {
                 fxq[mode] = try Self.pipeline(d, lib, "quadV", "fxF", mode)
             }
             mesh = try Self.pipeline(d, lib, "meshV", "meshF", "normal")
+            quadFB = try Self.pipeline(d, lib, "quadV", "quadFB", "replace")
+            fxFB = try Self.pipeline(d, lib, "quadV", "fxFB", "replace")
         } catch {
             NSLog("LiveWall: Metal shaders failed: %@", error.localizedDescription)
             return nil
@@ -287,7 +643,7 @@ private final class MetalShared {
         pd.fragmentFunction = lib.makeFunction(name: f)
         let ca = pd.colorAttachments[0]!
         ca.pixelFormat = .bgra8Unorm
-        ca.isBlendingEnabled = true
+        ca.isBlendingEnabled = mode != "replace"
         // Те же формулы, что gl.blendFunc в scene.html (цвета premultiplied)
         let (src, dst): (MTLBlendFactor, MTLBlendFactor)
         switch mode {
@@ -382,6 +738,15 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     private var puppets: [String: Puppet] = [:]
     private var puppetLoading: Set<String> = []
 
+    // Привязки и скрипты Wallpaper Engine: значения свойств обоев, результаты SceneScript по слоям
+    private var propValues: [String: PropertyValue] = [:]
+    private var scriptHost: SceneScriptHost?
+    private var scriptClock = 0.0
+    private struct Dyn { var visible: Bool?; var alpha: Double?; var text: String?; var origin: [Double]?; var scale: [Double]?; var angles: [Double]?; var color: [Double]? }
+    private var dyn: [String: Dyn] = [:]
+    private var sound: SceneSoundPlayer?
+    private var masterVolume: Float = 0
+
     /// nil — Metal недоступен или сцену не удалось прочитать: тогда используется WebKit.
     static func make(item: WallpaperItem) -> MetalSceneRenderer? {
         guard let gpu = MetalShared.shared,
@@ -397,7 +762,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         let ml = host.metalLayer
         ml.device = gpu.device
         ml.pixelFormat = .bgra8Unorm
-        ml.framebufferOnly = true
+        ml.framebufferOnly = !scene.layers.contains { $0.post == true }   // слоям постобработки нужна копия кадра
         ml.isOpaque = true
         ml.maximumDrawableCount = 3
         ml.allowsNextDrawableTimeout = true
@@ -409,6 +774,8 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
 
     func start() {
         stopped = false
+        if scriptHost == nil { setupScripts() }
+        if sound == nil, let snd = scene.sounds { sound = SceneSoundPlayer(sounds: snd, base: base); sound?.update(props: propValues); sound?.setVolume(masterVolume) }
         preloadTextures()
         needFrames = 3
         scheduleNext(immediate: true)
@@ -416,21 +783,26 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
 
     func stop() {
         stopped = true
+        sound?.stop(); sound = nil
         timer?.cancel(); timer = nil
     }
 
     func setPaused(_ p: Bool) {
         paused = p
+        sound?.setPaused(p)
         if p { needFrames = max(needFrames, 1) }
         lastTick = nil
         scheduleNext(immediate: true)
     }
 
-    func setVolume(_ volume: Float) {}
+    func setVolume(_ volume: Float) { masterVolume = volume; sound?.setVolume(volume) }
     func setFPS(_ f: Int) { fps = f > 0 ? f : 60 }
     func setSmartFPS(_ idle: Int) { smartIdle = idle }
 
     func applyProperties(_ props: [WallpaperProperty]) {
+        if propValues.isEmpty, let d = scene.propDefaults { propValues = d }
+        for p in props { propValues[p.key] = p.value }
+        sound?.update(props: propValues)
         if let v = props.value("parallax")?.double { propParallax = v }
         if let v = props.value("speed")?.double { propSpeed = v }
         if let v = props.value("quality")?.double { propQuality = v }
@@ -577,6 +949,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         let k = CGFloat(min(1, rdt * 5))
         smoothMouse.x += (rawMouse.x - smoothMouse.x) * k
         smoothMouse.y += (rawMouse.y - smoothMouse.y) * k
+        runScripts(dt: rdt)
         encode(into: drawable.texture, cb: cb, dt: dt)
         cb.present(drawable)
         let sem = inFlight
@@ -614,12 +987,26 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         rp.colorAttachments[0].storeAction = .store
         let bg = Self.hex(scene.background)
         rp.colorAttachments[0].clearColor = MTLClearColor(red: Double(bg.x), green: Double(bg.y), blue: Double(bg.z), alpha: 1)
-        guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
+        guard var enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
         enc.setFragmentSamplerState(gpu.sampler, index: 0)
-        for L in scene.layers where L.visible {
+        for L0 in scene.layers {
+            guard let L = effective(L0) else { continue }
             switch L.kind {
             case .image:
-                if let pt = puppetTex[L.id] {
+                if L.post == true {
+                    // Слой постобработки: то, что уже нарисовано в его рамке, — текстура для его эффектов
+                    enc.endEncoding()
+                    let X = xform(L, L.width, L.height)
+                    let pt = postTexture(L, from: target, X: X, cb: cb)
+                    rp.colorAttachments[0].loadAction = .load
+                    guard let e2 = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
+                    enc = e2
+                    enc.setFragmentSamplerState(gpu.sampler, index: 0)
+                    if let pt {
+                        quad(enc, Tex(t: pt, w: pt.width, h: pt.height), X, blend: "normal", tint: SIMD4(1, 1, 1, 1),
+                             opacity: Float(L.opacity), hsb: SIMD3(0, 1, 1), wave: .zero, blur: 0, feather: 0, fx: L.fx)
+                    }
+                } else if let pt = puppetTex[L.id] {
                     drawSprite(enc, L, Tex(t: pt, w: pt.width, h: pt.height), L.width, L.height, Self.hex(L.tint))
                 } else if let file = L.file, let t = texture(file) {
                     drawSprite(enc, L, t, Double(t.w), Double(t.h), Self.hex(L.tint))
@@ -634,6 +1021,134 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         }
         if scene.ambient == true { drawAmbient(enc, dt: dt) }
         enc.endEncoding()
+    }
+
+    private var postTex: [String: MTLTexture] = [:]
+
+    /// Копия кадра в рамке слоя постобработки (с mip-уровнями — для размытия и лучей).
+    private func postTexture(_ L: SceneLayer, from target: MTLTexture, X: Xf, cb: MTLCommandBuffer) -> MTLTexture? {
+        let k = Float(target.width) / Float(max(1, W))           // точки → пиксели кадра
+        let tw = max(1, min(8192, Int((X.sw * k).rounded()))), th = max(1, min(8192, Int((X.sh * k).rounded())))
+        var t = postTex[L.id]
+        if t == nil || t!.width != tw || t!.height != th {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: target.pixelFormat, width: tw, height: th, mipmapped: true)
+            td.usage = [.shaderRead]; td.storageMode = .private
+            t = gpu.device.makeTexture(descriptor: td)
+            postTex[L.id] = t
+        }
+        guard let t, let blit = cb.makeBlitCommandEncoder() else { return nil }
+        // Пересечение рамки слоя и кадра (в пикселях кадра); поворот у таких слоёв не поддерживается
+        let x0 = Int(((X.cx - X.sw / 2) * k).rounded()), y0 = Int(((X.cy - X.sh / 2) * k).rounded())
+        let sx = max(0, x0), sy = max(0, y0)
+        let ex = min(target.width, x0 + tw), ey = min(target.height, y0 + th)
+        if ex > sx && ey > sy {
+            blit.copy(from: target, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: sx, y: sy, z: 0),
+                      sourceSize: MTLSize(width: ex - sx, height: ey - sy, depth: 1),
+                      to: t, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: sx - x0, y: sy - y0, z: 0))
+        }
+        blit.generateMipmaps(for: t)
+        blit.endEncoding()
+        return t
+    }
+
+    // MARK: Привязки и скрипты Wallpaper Engine
+
+    private func condOK(_ c: SceneCond) -> Bool {
+        guard let v = propValues[c.prop] else { return true }   // свойства нет — как в WE по умолчанию
+        if let e = c.equals { return v.string == e }
+        return v.bool
+    }
+
+    /// Слой с учётом свойств обоев и скриптов; nil — сейчас не виден.
+    private func effective(_ L: SceneLayer) -> SceneLayer? {
+        guard L.visible else { return nil }
+        if let c = L.showIf, !condOK(c) { return nil }
+        let d = dyn[L.id]
+        if L.alphaProp == nil && L.colorProp == nil && d == nil { return L }
+        var L2 = L
+        if let p = L.alphaProp, let v = propValues[p] { L2.opacity = v.double }
+        if let p = L.colorProp, let v = propValues[p] { L2.tint = Self.weHex(v.string) ?? L2.tint }
+        if let d {
+            if d.visible == false { return nil }
+            if let a = d.alpha { L2.opacity = a }
+            if let t = d.text { L2.text = t }
+            if let o = d.origin { L2.x = o[0] / scene.width; L2.y = 1 - o[1] / scene.height }
+            if let sc = d.scale { L2.scale = L.scale * sc[0] }
+            if let a = d.angles { L2.rotation = -a[2] * 180 / .pi }
+            if let c = d.color { L2.tint = Self.weHex(c.map { String($0) }.joined(separator: " ")) ?? L2.tint }
+        }
+        if L2.opacity <= 0.002 && L.kind != .particles { return nil }
+        return L2
+    }
+
+    /// «0.5 0.2 1» (цвет WE) → «#80331a».
+    static func weHex(_ s: String) -> String? {
+        let c = s.split(separator: " ").compactMap { Double($0) }
+        guard c.count >= 3 else { return nil }
+        func h(_ v: Double) -> Int { Int((max(0, min(1, v)) * 255).rounded()) }
+        return String(format: "#%02x%02x%02x", h(c[0]), h(c[1]), h(c[2]))
+    }
+
+    private func setupScripts() {
+        let withScripts = scene.layers.filter { !($0.scripts ?? []).isEmpty }
+        guard !withScripts.isEmpty else { return }
+        let host = SceneScriptHost()
+        for L in withScripts {
+            for sc in L.scripts ?? [] { host.add(layer: L.id, script: sc, initial: initialValue(L, sc.key)) }
+        }
+        scriptHost = host.isEmpty ? nil : host
+    }
+
+    private func initialValue(_ L: SceneLayer, _ key: String) -> Any {
+        switch key {
+        case "alpha": return L.opacity
+        case "visible": return L.visible
+        case "text": return L.text
+        case "origin": return [L.x * scene.width, (1 - L.y) * scene.height, 0]
+        case "scale": return [1.0, 1.0, 1.0]
+        case "angles": return [0.0, 0.0, -L.rotation * .pi / 180]
+        case "color": return [1.0, 1.0, 1.0]
+        default: return 0
+        }
+    }
+
+    /// Скрипты — 10 раз в секунду: этого хватает для часов и плавной смены дня и ночи.
+    private func runScripts(dt: Double) {
+        guard let host = scriptHost else { return }
+        scriptClock += dt
+        guard scriptClock >= 0.1 || dyn.isEmpty else { return }
+        let step = scriptClock; scriptClock = 0
+        var props: [String: Any] = [:]
+        for (k, v) in propValues {
+            switch v { case .bool(let b): props[k] = b; case .number(let n): props[k] = n; case .string(let s): props[k] = s }
+        }
+        host.setEngine(runtime: time, frametime: step, cursor: smoothMouse, width: scene.width, height: scene.height,
+                       props: props, audio: au.level)
+        for L in scene.layers {
+            guard let scs = L.scripts, !scs.isEmpty else { continue }
+            var d = dyn[L.id] ?? Dyn()
+            for sc in scs {
+                let cur: Any
+                switch sc.key {
+                case "alpha": cur = d.alpha ?? L.opacity
+                case "text": cur = d.text ?? L.text
+                default: cur = initialValue(L, sc.key)
+                }
+                guard let r = host.run(layer: L.id, key: sc.key, value: cur), !r.isUndefined, !r.isNull else { continue }
+                switch sc.key {
+                case "alpha": if r.isNumber { d.alpha = r.toDouble() }
+                case "visible": if r.isBoolean || r.isNumber { d.visible = r.toBool() }
+                case "text": d.text = r.toString()
+                case "origin": d.origin = SceneScriptHost.vec(r)
+                case "scale": d.scale = SceneScriptHost.vec(r)
+                case "angles": d.angles = SceneScriptHost.vec(r)
+                case "color": d.color = SceneScriptHost.vec(r)
+                default: break
+                }
+            }
+            dyn[L.id] = d
+        }
+        needFrames = max(needFrames, 1)
     }
 
     private struct Xf { var cx: Float; var cy: Float; var sw: Float; var sh: Float; var rot: Float }
@@ -651,11 +1166,11 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
 
     private func quad(_ enc: MTLRenderCommandEncoder, _ t: Tex?, _ X: Xf, blend: String, tint: SIMD4<Float>,
                       opacity: Float, hsb: SIMD3<Float>, wave: SIMD4<Float>, blur: Float, feather: Float,
-                      fx: [SceneFX]? = nil) {
+                      fx: [SceneFX]? = nil, weBlend: Int? = nil) {
         var fxBuf: [SIMD4<Float>] = []
         var fxMasks: [MTLTexture] = []
         if let fx, !fx.isEmpty, t != nil {
-            fxBuf = [SIMD4<Float>](repeating: .zero, count: 1 + 12 * 4)
+            fxBuf = [SIMD4<Float>](repeating: .zero, count: 2 + 12 * 5)
             var k = 0
             for e in fx where k < 12 {
                 var mask: MTLTexture? = nil
@@ -663,19 +1178,26 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
                     guard let mt = texture(m) else { continue }       // маска ещё грузится — без этого эффекта
                     mask = mt.t
                 }
-                let p = e.p + [Double](repeating: 0, count: max(0, 13 - e.p.count))
-                let o = 1 + k * 4
-                fxBuf[o] = SIMD4(Float(p[0]), Float(p[1]), Float(p[2]), Float(p[3]))
-                fxBuf[o + 1] = SIMD4(Float(p[4]), Float(p[5]), Float(p[6]), Float(p[7]))
-                fxBuf[o + 2] = SIMD4(Float(p[8]), Float(p[9]), Float(p[10]), Float(p[11]))
-                fxBuf[o + 3] = SIMD4(Float(p[12]), mask != nil ? 1 : 0, 0, 0)
+                // Последнее число — тип эффекта; параметров 16 (у сцен версии 2 — 12)
+                guard let type = e.p.last else { continue }
+                let p = Array(e.p.dropLast()) + [Double](repeating: 0, count: max(0, 16 - (e.p.count - 1)))
+                let o = 2 + k * 5
+                for r in 0..<4 { fxBuf[o + r] = SIMD4(Float(p[r * 4]), Float(p[r * 4 + 1]), Float(p[r * 4 + 2]), Float(p[r * 4 + 3])) }
+                fxBuf[o + 4] = SIMD4(Float(type), mask != nil ? 1 : 0, 0, 0)
                 fxMasks.append(mask ?? gpu.white)
                 k += 1
             }
             fxBuf[0] = SIMD4(Float(k), Float(time), 0, 0)
+            fxBuf[1] = SIMD4(Float(smoothMouse.x), Float(smoothMouse.y), Float(au.level * 4), 0)
             if k == 0 { fxBuf = [] }
         }
-        enc.setRenderPipelineState(fxBuf.isEmpty ? gpu.quadPipeline(blend) : gpu.fxPipeline(blend))
+        if let m = weBlend, let pq = gpu.quadFB, let pf = gpu.fxFB {
+            enc.setRenderPipelineState(fxBuf.isEmpty ? pq : pf)
+            var bm = SIMD4<Int32>(Int32(m), 0, 0, 0)
+            enc.setFragmentBytes(&bm, length: 16, index: 2)
+        } else {
+            enc.setRenderPipelineState(fxBuf.isEmpty ? gpu.quadPipeline(blend) : gpu.fxPipeline(blend))
+        }
         if !fxBuf.isEmpty {
             fxBuf.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1) }
             for i in 0..<12 { enc.setFragmentTexture(i < fxMasks.count ? fxMasks[i] : gpu.white, index: 1 + i) }
@@ -696,7 +1218,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         let wave: SIMD4<Float> = L.waveEnabled ? SIMD4(Float(L.waveAmplitude), Float(L.waveFrequency), Float(L.waveSpeed), L.waveVertical ? 1 : 0) : .zero
         let feather = Float(L.feather ?? 0)
         quad(enc, t, X, blend: L.blend, tint: tint, opacity: Float(L.opacity), hsb: hsb, wave: wave, blur: 0, feather: feather,
-             fx: L.kind == .image ? L.fx : nil)
+             fx: L.kind == .image ? L.fx : nil, weBlend: L.weBlend)
         if L.glowEnabled {
             let gi = L.glowIntensity * (1 + (L.audioPulse > 0 ? band(L.audioBand) * 2 : 0))
             let G = Xf(cx: X.cx, cy: X.cy, sw: X.sw * 1.03, sh: X.sh * 1.03, rot: X.rot)

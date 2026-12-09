@@ -255,109 +255,303 @@ enum WEPuppet {
 /// Эффекты WE работают только внутри своей маски (кончики веток, пряди волос, облака). Раньше любой
 /// «shake/waves/sway» превращался в волну на весь слой, и картинка целиком «плыла». Теперь эффект
 /// переносится со своими параметрами и маской, а рисует его MetalSceneRenderer.
-enum WEEffects {
-    /// Типы — номера в шейдере MetalSceneRenderer (fxF).
-    static let types: [String: Int] = ["waterwaves": 1, "shake": 2, "foliagesway": 3, "waterflow": 4,
-                                       "waterripple": 5, "spin": 6, "swing": 7, "opacity": 8, "tint": 9]
-    static let maxPerLayer = 12
-    static let maskMaxSide = 1024
+/// Параметры одного эффекта WE. Значения собираются из всех проходов (у godrays шум задан в первом,
+/// цвет — во втором), имена приводятся к каноническим (старые сцены пишут подписи из редактора:
+/// «ui_editor_properties_ray_threshold» вместо «raythreshold»), а всё, чего нет в сцене, берётся
+/// из каталога значений по умолчанию (WECatalog) — так же, как это делает сам WE.
+struct WEFxParams {
+    let name: String
+    let cat: WECatalog.Effect?
+    private(set) var values: [String: Any] = [:]
+    private(set) var combos: [String: Int] = [:]
+    private(set) var textures: [Int: String] = [:]      // проход * 16 + слот → путь, только заданные явно
 
-    struct Out { var fx: [SceneFX] = []; var files: [String: Data] = [:]; var handled: Set<Int> = [] }
+    init(_ e: [String: Any], name: String) {
+        self.name = name
+        cat = WECatalog.effects[name]
+        for (pi, pass) in ((e["passes"] as? [[String: Any]]) ?? []).enumerated() {
+            for (k, v) in (pass["constantshadervalues"] as? [String: Any]) ?? [:] {
+                let key = canon(k)
+                if values[key] == nil { values[key] = v }
+            }
+            for (k, v) in (pass["combos"] as? [String: Any]) ?? [:] {
+                if let n = (WEValue.resolve(v) as? NSNumber)?.intValue { combos[k.uppercased()] = n }
+            }
+            for (slot, t) in ((pass["textures"] as? [Any]) ?? []).enumerated() {
+                if let t = t as? String, !t.isEmpty { textures[pi * 16 + slot] = t }
+            }
+        }
+    }
 
-    typealias TexLoader = (String) -> CGImage?
+    private func canon(_ k: String) -> String {
+        let n = WECatalog.norm(k)
+        return cat?.aliases[n] ?? n
+    }
 
-    private static func val(_ v: Any?) -> Any? {
-        if let d = v as? [String: Any], d["value"] != nil { return d["value"] }
+    func vec(_ k: String) -> [Double] {
+        let key = canon(k)
+        let v = WEValue.numbers(values[key])
+        return v.isEmpty ? (cat?.params[key] ?? []) : v
+    }
+    func n(_ k: String, _ d: Double = 0) -> Double { vec(k).first ?? d }
+    func v2(_ k: String, _ d: (Double, Double)) -> (Double, Double) { let a = vec(k); return a.count >= 2 ? (a[0], a[1]) : d }
+    func v3(_ k: String, _ d: [Double] = [1, 1, 1]) -> [Double] { let a = vec(k); return a.count >= 3 ? Array(a.prefix(3)) : d }
+    func combo(_ k: String) -> Int { combos[k] ?? cat?.combos[k] ?? 0 }
+    var blendMode: Double { Double(combo("BLENDMODE")) }
+
+    /// Текстура из пакета сцены в слоте (встроенные util/… и буферы _rt_… в пакете не лежат).
+    func tex(_ slot: Int, pass: Int = 0) -> String? {
+        guard let t = textures[pass * 16 + slot], !t.hasPrefix("util/"), !t.hasPrefix("_rt_") else { return nil }
+        return t
+    }
+    /// Маска прозрачности: первая заданная текстура в слоте, который в каталоге помечен как маска.
+    var opacityMask: String? {
+        for (slot, mode) in (cat?.masks ?? [:]).sorted(by: { $0.key < $1.key }) where mode == "opacitymask" {
+            if let t = tex(slot % 16, pass: slot / 16) { return t }
+        }
+        return nil
+    }
+    /// Эффект читает изображение другого слоя (буфер _rt_…) — такое повторить нельзя.
+    var readsOtherLayer: Bool { textures.contains { $0.key % 16 > 0 && $0.value.hasPrefix("_rt_") } }
+}
+
+/// Значения WE: «как есть», строкой «1 0.5 0» или {"value": …, "user": "имя свойства"}.
+enum WEValue {
+    static func resolve(_ v: Any?) -> Any? {
+        if let d = v as? [String: Any], let x = d["value"] { return x }
         return v
     }
-    private static func vec(_ v: Any?) -> [Double] {
-        let x = val(v)
-        if let s = x as? String { return s.split(separator: " ").compactMap { Double($0) } }
+    static func numbers(_ v: Any?) -> [Double] {
+        let x = resolve(v)
+        if let b = x as? Bool { return [b ? 1 : 0] }
         if let n = x as? NSNumber { return [n.doubleValue] }
-        if let a = x as? [NSNumber] { return a.map(\.doubleValue) }
+        if let s = x as? String {
+            return s.split(whereSeparator: { $0 == " " || $0 == "," }).compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        }
+        if let a = x as? [Any] { return a.compactMap { ($0 as? NSNumber)?.doubleValue } }
         return []
     }
+}
+
+enum WEEffects {
+    /// Типы — номера в шейдере MetalSceneRenderer (fxF). Набор параметров каждого — см. convert.
+    static let types: [String: Int] = [
+        "waterwaves": 1, "shake": 2, "foliagesway": 3, "waterflow": 4, "waterripple": 5, "spin": 6, "swing": 7,
+        "opacity": 8, "tint": 9, "scroll": 10, "transform": 11, "twirl": 12, "skew": 13, "fisheye": 14, "iris": 15,
+        "cloudmotion": 16, "chromaticaberration": 17, "pulse": 18, "filmgrain": 19, "shine": 20, "godrays": 21,
+        "blur": 22, "blurprecise": 22, "blurradial": 22, "colorkey": 23, "nitro": 24, "clouds": 25, "shimmer": 26,
+        "blend": 27, "perspective": 28, "edgedetection": 29, "vhs": 30, "glitter": 31, "localcontrast": 32,
+        "refraction": 33, "depthparallax": 34, "watercaustics": 35,
+        "motionblur": 0,
+    ]
+    static let maxPerLayer = 12
+    static let paramCount = 16
+    static let maskMaxSide = 1024
+
+    struct Out { var fx: [SceneFX] = []; var files: [String: Data] = [:]; var handled: Set<Int> = []; var notes: [String] = [] }
+
+    typealias TexLoader = (String) -> CGImage?
 
     /// effects — массив «effects» объекта сцены; texAspect — ширина/высота картинки слоя.
     static func convert(_ effects: [[String: Any]], layerFile: String, texAspect: Double, load: TexLoader) -> Out {
         var out = Out()
         for (i, e) in effects.enumerated() {
-            if (val(e["visible"]) as? Bool) == false || (val(e["visible"]) as? NSNumber)?.boolValue == false { out.handled.insert(i); continue }
+            if let v = WEValue.numbers(e["visible"]).first, v == 0 { out.handled.insert(i); continue }
             let file = (e["file"] as? String ?? "").lowercased()
-            let name = file.split(separator: "/").dropFirst().first.map(String.init) ?? ""
+            let name = WECompat.effectName(file)
+            switch WECompat.effect(name).support {
+            case .noop: out.handled.insert(i); continue
+            case .unsupported: continue
+            case .native, .approximate: break
+            }
             guard let type = types[name] else { continue }
             out.handled.insert(i)
-            guard out.fx.count < maxPerLayer else { continue }
-            let pass = (e["passes"] as? [[String: Any]])?.first ?? [:]
-            let v = pass["constantshadervalues"] as? [String: Any] ?? [:]
-            let combos = pass["combos"] as? [String: Any] ?? [:]
-            let texs = (pass["textures"] as? [Any])?.map { $0 as? String } ?? []
-            func n(_ k: String, _ d: Double) -> Double { vec(v[k]).first ?? d }
-            func v2(_ k: String, _ d: (Double, Double)) -> (Double, Double) { let a = vec(v[k]); return a.count >= 2 ? (a[0], a[1]) : d }
-            func combo(_ k: String) -> Double { (val(combos[k]) as? NSNumber)?.doubleValue ?? 0 }
-            func tex(_ i: Int) -> String? {
-                guard i < texs.count, let t = texs[i], !t.hasPrefix("util/"), !t.hasPrefix("_rt_") else { return nil }
-                return t
-            }
-            var p = [Double](repeating: 0, count: 12)
-            // Каналы маски: r, g, b, a — по каждому: путь текстуры и какие её каналы взять
-            var chans: [(String, [Int])?] = [nil, nil, nil, nil]
+            if type == 0 { continue }
+            guard out.fx.count < maxPerLayer else { out.notes.append(tr("у слоя больше %@ эффектов — лишние пропущены", maxPerLayer)); continue }
+            let P = WEFxParams(e, name: name)
+            if P.readsOtherLayer && name == "blend" { out.notes.append(tr("эффект «%@» смешивает с другим слоем — не переносится", name)); continue }
+            var p = [Double](repeating: 0, count: paramCount)
+            // Каналы маски: r, g, b, a — по каждому: путь текстуры и какой её канал взять
+            var chans: [(String, Int)?] = [nil, nil, nil, nil]
             var defaults: [UInt8] = [255, 128, 255, 0]
+            let mask = P.opacityMask
+            func useMask() { if let m = mask { chans[0] = (m, 0) } }
+            func put(_ i: Int, _ v: [Double]) { for (k, x) in v.enumerated() where i + k < paramCount { p[i + k] = x } }
             switch type {
             case 1: // waterwaves
-                let dir = n("direction", 0)
-                let d = (-sin(dir), cos(dir))                       // rotateVec2((0,1), dir)
-                p[0] = d.0; p[1] = d.1; p[2] = n("scale", 200); p[3] = n("speed", 5)
-                let s = n("strength", 0.1); p[4] = s * s
-                if let m = tex(1) { chans[0] = (m, [0]) }
-                if let t = tex(2) { chans[3] = (t, [0]); p[5] = 1 }
-            case 2: // shake
-                guard let flow = tex(1) else { continue }          // без карты направлений тряски нет
-                p[0] = n("speed", 1); let a = n("strength", 0.1); p[1] = a * a
-                let b = v2("bounds", (0, 1)); p[2] = b.0; p[3] = 1 / max(0.0001, b.1 - b.0)
-                let f = v2("friction", (1, 1)); p[4] = f.0; p[5] = f.1
-                p[6] = combo("DIRECTION"); p[7] = combo("NOISE")
-                chans[0] = (flow, [0]); chans[1] = (flow, [1])
-                if let o = tex(3) { chans[2] = (o, [0]) }
-                if let t = tex(2) { chans[3] = (t, [0]); p[8] = 1 }
+                let dir = P.n("direction")
+                p[0] = -sin(dir); p[1] = cos(dir); p[2] = P.n("scale", 200); p[3] = P.n("speed", 5)
+                let s = P.n("strength", 0.1); p[4] = s * s
+                useMask()
+                if let t = P.tex(2) { chans[3] = (t, 0); p[5] = 1 }
+            case 2: // shake: без карты направлений тряски нет
+                guard let flow = P.tex(1) else { continue }
+                p[0] = P.n("speed", 1); let a = P.n("strength", 0.1); p[1] = a * a
+                let b = P.v2("bounds", (0, 1)); p[2] = b.0; p[3] = 1 / max(0.0001, b.1 - b.0)
+                let f = P.v2("friction", (1, 1)); p[4] = f.0; p[5] = f.1
+                p[6] = Double(P.combo("DIRECTION")); p[7] = Double(P.combo("NOISE"))
+                chans[0] = (flow, 0); chans[1] = (flow, 1)
+                if let o = P.tex(3) { chans[2] = (o, 0) }
+                if let t = P.tex(2) { chans[3] = (t, 0); p[8] = 1 }
             case 3: // foliagesway (режим UV)
-                if combo("MODE") != 0 { continue }
-                p[0] = n("speeduv", 5); p[1] = n("power", 1); p[2] = n("phase", 0.5)
-                let s = n("strength", 0.1); p[3] = s * s * 0.005
-                p[4] = n("scale", 0.1)
-                let aspect = texAspect * n("ratio", 0.3), dir = n("scrolldirection", 0)
+                if P.combo("MODE") != 0 { continue }
+                p[0] = P.n("speeduv", 5); p[1] = P.n("power", 1); p[2] = P.n("phase", 0.5)
+                let s = P.n("strength", 0.1); p[3] = s * s * 0.005
+                p[4] = P.n("scale", 0.1)
+                let aspect = texAspect * P.n("ratio", 0.3), dir = P.n("scrolldirection")
                 let vx = 1 / aspect, vy = aspect
                 p[5] = vx * cos(dir) - vy * sin(dir); p[6] = vx * sin(dir) + vy * cos(dir); p[7] = dir
-                if let m = tex(1) { chans[0] = (m, [0]) }
+                useMask()
             case 4: // waterflow
-                guard let flow = tex(1) else { continue }
-                p[0] = n("speed", 1); p[1] = n("strength", 1)
-                chans[0] = (flow, [0]); chans[1] = (flow, [1])
-                if let ph = tex(2) { chans[2] = (ph, [0]) } else { defaults[2] = 0 }
+                guard let flow = P.tex(1) else { continue }
+                p[0] = P.n("speed", 1); p[1] = P.n("strength", 1)
+                chans[0] = (flow, 0); chans[1] = (flow, 1)
+                if let ph = P.tex(2) { chans[2] = (ph, 0) } else { defaults[2] = 0 }
             case 5: // waterripple — нормали воды считаются в шейдере
-                let a = n("animationspeed", 0.15); p[0] = a * a
-                let dir = n("scrolldirection", 0), ss = n("scrollspeed", 0)
+                let a = P.n("animationspeed", 0.15); p[0] = a * a
+                let dir = P.n("scrolldirection"), ss = P.n("scrollspeed")
                 p[1] = -sin(dir) * ss * ss; p[2] = cos(dir) * ss * ss
-                p[3] = n("scale", 1); let s = n("ripplestrength", 0.1); p[4] = s * s
-                p[5] = texAspect; p[6] = n("ratio", 1)
-                if let m = tex(1) { chans[0] = (m, [0]) }
+                p[3] = P.n("scale", 1); let s = P.n("ripplestrength", 0.1); p[4] = s * s
+                p[5] = texAspect; p[6] = P.n("ratio", 1)
+                useMask()
             case 6: // spin
-                let c = v2("center", (0.5, 0.5)); p[0] = c.0; p[1] = c.1
-                p[2] = n("size", 0.1); p[3] = n("feather", 0.002); p[4] = n("speed", 1); p[5] = texAspect
-                if let m = tex(1) { chans[0] = (m, [0]) }
+                let c = P.v2("center", (0.5, 0.5)); p[0] = c.0; p[1] = c.1
+                p[2] = P.n("size", 0.1); p[3] = P.n("feather", 0.002); p[4] = P.n("speed", 1); p[5] = texAspect
+                useMask()
             case 7: // swing
-                let p0 = v2("point0", (0.25, 0.5)), p1 = v2("point1", (0.75, 0.5))
+                let p0 = P.v2("point0", (0.25, 0.5)), p1 = P.v2("point1", (0.75, 0.5))
                 p[0] = p0.0; p[1] = p0.1; p[2] = p1.0; p[3] = p1.1
-                p[4] = n("size", 0.4); p[5] = n("center", 0.5); p[6] = n("feather", 0.01); p[7] = n("speed", 2)
-                p[8] = n("amount", 0.2); p[9] = texAspect; p[10] = combo("DOUBLESIDED")
-                if let m = tex(1) { chans[0] = (m, [0]) }
+                p[4] = P.n("size", 0.4); p[5] = P.n("center", 0.5); p[6] = P.n("feather", 0.01); p[7] = P.n("speed", 2)
+                p[8] = P.n("amount", 0.2); p[9] = texAspect; p[10] = Double(P.combo("DOUBLESIDED"))
+                useMask()
             case 8: // opacity
-                p[0] = n("alpha", 1)
-                if let m = tex(1) { chans[0] = (m, [0]) }
-            case 9: // tint
-                let c = vec(v["color"]); p[0] = c.count > 0 ? c[0] : 1; p[1] = c.count > 1 ? c[1] : 1; p[2] = c.count > 2 ? c[2] : 1
-                p[3] = n("alpha", 1)
-                if let m = tex(1) { chans[0] = (m, [0]) }
+                p[0] = P.n("alpha", 1); useMask()
+            case 9: // tint: режим смешивания по умолчанию — 30 («Оттенок»), не заливка
+                put(0, P.v3("color", [1, 0, 0])); p[3] = P.n("alpha", 1); p[4] = P.blendMode; useMask()
+            case 10: // scroll
+                let sx = P.n("speedx", 0.2), sy = P.n("speedy", 0.2)
+                p[0] = (sx < 0 ? -1 : 1) * sx * sx; p[1] = (sy < 0 ? -1 : 1) * sy * sy
+                let r = P.v2("repeat", (1, 1)); p[2] = r.0; p[3] = r.1
+            case 11: // transform
+                p[0] = P.n("angle"); let o = P.v2("offset", (0, 0)); p[1] = o.0; p[2] = o.1
+                let sc = P.v2("scale", (1, 1)); p[3] = sc.0; p[4] = sc.1; p[5] = Double(P.combo("CLAMP"))
+            case 12: // twirl
+                let c = P.v2("center", (0.5, 0.5)); p[0] = c.0; p[1] = c.1
+                p[2] = P.n("size", 0.5); p[3] = P.n("feather", 0.002); p[4] = P.n("ratio", 1); p[5] = P.n("angle")
+                p[6] = P.n("amount", 1); p[7] = P.n("speed", 1); p[8] = P.n("phase"); p[9] = texAspect
+                p[10] = Double(P.combo("ELLIPTICAL") + 2 * P.combo("INNER") + 4 * P.combo("REPEAT"))
+                p[11] = P.n("noiseamount", 0.5) * Double(P.combo("NOISE")); p[12] = P.n("noisespeed", 0.15)
+                useMask()
+            case 13: // skew
+                p[0] = P.n("top"); p[1] = P.n("bottom"); p[2] = P.n("left"); p[3] = P.n("right"); p[4] = Double(P.combo("REPEAT"))
+            case 14: // fisheye
+                p[0] = P.n("size", 1); p[1] = P.n("distortion", 1); let c = P.v2("center", (0.5, 0.5)); p[2] = c.0; p[3] = c.1
+                p[4] = Double(P.combo("BACKGROUND"))
+            case 15: // iris (движение глаз)
+                let sc = P.v2("scale", (1, 1)); p[0] = sc.0; p[1] = sc.1
+                p[2] = P.n("speed", 1); p[3] = P.n("rough", 0.2); p[4] = P.n("noiseamount", 0.5); p[5] = P.n("phase")
+                useMask()
+            case 16: // cloudmotion
+                p[0] = P.n("amount", 0.1); p[1] = P.n("direction", 1.5708); p[2] = P.n("speed", 0.02)
+                p[3] = P.n("granularity", 2); p[4] = P.n("granularityhorizontal", 0.5)
+                useMask()
+            case 17: // chromaticaberration
+                p[0] = Double(P.combo("MODE")); p[1] = Double(P.combo("VARIATION"))
+                let c = P.v2("center", (0.5, 0.5)); p[2] = c.0; p[3] = c.1
+                p[4] = P.n("strength", 1); p[5] = P.n("centerfalloff", 1); p[6] = P.n("direction", 1.5708)
+                useMask()
+            case 18: // pulse
+                p[0] = P.n("speed", 3); p[1] = P.n("phase"); p[2] = P.n("amount", 1)
+                let b = P.v2("bounds", (0, 1)); p[3] = b.0; p[4] = b.1
+                p[5] = P.n("noisespeed", 0.5); p[6] = P.n("noiseamount"); p[7] = P.n("power", 1)
+                let lo = P.v3("tintlow"), hi = P.v3("tinthigh")
+                // Цвет и прозрачность сжаты: цвета упакованы попарно в целую и дробную часть нельзя — храним по каналам
+                put(8, lo); put(11, hi)
+                p[14] = P.blendMode
+                p[15] = Double(P.combo("PULSECOLOR") + 2 * P.combo("PULSEALPHA") + 4 * P.combo("AUDIOPROCESSING").signum())
+                useMask()
+            case 19: // filmgrain
+                p[0] = P.n("strength", 2); p[1] = P.n("exponent", 0.5); p[2] = P.n("scale", 10)
+                p[3] = Double(P.combo("GREYSCALE")); p[4] = P.blendMode; p[5] = texAspect
+                useMask()
+            case 20, 21: // shine, godrays: лучи от ярких мест слоя
+                p[0] = P.n("raythreshold", 0.5); p[1] = P.n("raylength", type == 20 ? 0.1 : 0.5); p[2] = P.n("rayintensity", 1)
+                put(3, P.v3("color"))
+                if type == 20 {
+                    p[6] = P.n("direction"); p[7] = P.n("speed"); p[8] = Double(max(2, min(5, P.combo("EDGES"))))
+                } else {
+                    let c = P.v2("center", (0.5, 0.5)); p[6] = c.0; p[7] = c.1
+                    p[8] = Double(P.combo("CASTER")); p[14] = P.n("direction", .pi)
+                }
+                p[9] = texAspect; p[10] = P.blendMode
+                p[11] = P.combo("NOISE") != 0 ? P.n("noiseamount", 0.4) : 0; p[12] = P.n("noisescale", 3); p[13] = P.n("noisespeed", 0.15)
+                p[15] = P.n("noisesmoothness", 0.2)
+                useMask()
+            case 22: // размытие (обычное, точное, радиальное)
+                let sc = P.v2(name == "blurradial" ? "scale" : "scale", (1, 1))
+                p[0] = sc.0; p[1] = name == "blurradial" ? sc.0 : sc.1
+                p[2] = name == "blurradial" ? 1 : 0
+                let c = P.v2("center", (0.5, 0.5)); p[3] = c.0; p[4] = c.1
+                p[5] = Double(P.combo("KERNEL"))
+                useMask()
+            case 23: // colorkey
+                put(0, P.v3("color")); p[3] = P.n("tolerance", 0.1); p[4] = P.n("fuzziness"); p[5] = P.n("alpha")
+                p[6] = Double(P.combo("INVERT"))
+            case 24: // nitro
+                put(0, Array(P.vec("speed").prefix(4))); let sc = P.v2("scale", (1, 2)); p[4] = sc.0; p[5] = sc.1
+                put(6, P.v3("colorstart", [0, 0.5, 1])); put(9, P.v3("colorend"))
+                let r = P.v2("bounds", (0.3, 0.25)); p[12] = r.0; p[13] = r.1
+                p[14] = P.n("multiply", 1); p[15] = P.blendMode
+                useMask()
+            case 25: // clouds
+                put(0, Array(P.vec("speed").prefix(4)))
+                let sc = P.vec("scale"); p[4] = sc.count > 0 ? sc[0] : 1.3; p[5] = sc.count > 2 ? sc[2] : 0.5
+                p[6] = P.n("threshold"); p[7] = P.n("feather", 0.5)
+                put(8, P.v3("colorstart")); p[11] = P.n("alpha", 1); put(12, P.v3("colorend")); p[15] = P.blendMode
+                useMask()
+            case 26: // shimmer
+                p[0] = P.n("direction", 1.5708); p[1] = P.n("granularity", 1); p[2] = P.n("speed", 1); p[3] = P.n("delay", 2)
+                p[4] = P.n("width", 1); p[5] = P.n("brightness", 1); p[6] = P.n("offset"); put(7, P.v3("color"))
+                p[10] = P.blendMode; p[11] = Double(P.combo("MODE"))
+                useMask()
+            case 27: // blend: текстура из пакета, накладывается режимом смешивания
+                guard let bt = P.tex(1) else { continue }
+                p[0] = P.n("multiply", 1); p[1] = P.blendMode
+                chans = [(bt, 0), (bt, 1), (bt, 2), (bt, 3)]; defaults = [255, 255, 255, 255]
+                if let m = P.tex(7) { p[2] = 1; _ = m }   // маска прозрачности смешивания — по альфе текстуры
+            case 28: // perspective: углы картинки → обратная проекция (выходная точка → точка текстуры)
+                var q: [(Double, Double)] = []
+                for (k, d) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].enumerated() { q.append(P.v2("point\(k)", d)) }
+                guard let m = invHomography(q) else { continue }
+                put(0, m); p[9] = Double(P.combo("REPEAT"))
+            case 29: // edgedetection
+                put(0, P.v3("outlinecolor", [0, 0, 0])); put(3, P.v3("outlinecolorbg"))
+                p[6] = P.n("detectthreshold", 0.5); p[7] = P.n("detectmultiply", 1); p[8] = P.n("brightness", 1)
+                p[9] = P.n("alpha", 1); p[10] = P.blendMode
+            case 30: // vhs
+                p[0] = P.n("scale", 0.3); p[1] = P.n("strength", 1); p[2] = P.n("distortionstrength", 1); p[3] = P.n("distortionspeed", 1)
+                p[4] = P.n("distortionwidth", 1); p[5] = P.n("artifacts", 1); p[6] = P.n("chromatic", 0.3); p[7] = P.n("tracking", 0.5)
+                useMask()
+            case 31: // glitter
+                p[0] = P.n("scale", 1); p[1] = P.n("alpha", 1); put(2, P.v3("color")); p[5] = P.n("speed", 1); p[6] = P.n("density", 0.5)
+                p[7] = P.blendMode; p[8] = texAspect
+                useMask()
+            case 32: // localcontrast
+                p[0] = P.n("strength", 1); p[1] = Double(P.combo("GREYSCALE")); useMask()
+            case 33: // refraction — карта нормалей из пакета
+                guard let nm = P.tex(1) else { continue }
+                p[0] = P.n("strength", 0.1); let sc = P.v2("scale", (1, 1)); p[1] = sc.0; p[2] = sc.1
+                chans[0] = (nm, 0); chans[1] = (nm, 1)
+                if let m = mask { chans[2] = (m, 0) } else { defaults[2] = 255 }
+            case 34: // depthparallax — карта глубины из пакета, смещение от курсора
+                guard let dm = P.tex(1) else { continue }
+                let sc = P.v2("scale", (1, 1)); p[0] = sc.0; p[1] = sc.1; p[2] = P.n("sens", 1); p[3] = P.n("center", 0.3)
+                chans[1] = (dm, 0); if let m = mask { chans[0] = (m, 0) }
+            case 35: // watercaustics
+                p[0] = P.n("brightness", 1); p[1] = P.n("glow", 0.5); p[2] = P.n("granularity", 2); p[3] = P.n("speed", 1)
+                p[4] = P.n("timeoffset"); p[5] = P.n("distortion", 1); put(6, P.v3("colorstart", [0.7, 0.9, 1])); put(9, P.v3("colorend", [0.4, 0.6, 1]))
+                p[12] = texAspect; p[13] = P.blendMode
+                useMask()
             default: continue
             }
             var fx = SceneFX(type: name, mask: nil, p: p)
@@ -367,8 +561,10 @@ enum WEEffects {
                 if let d = packMask(chans, defaults: defaults, load: load) {
                     out.files[maskName] = d
                     fx.mask = maskName
-                } else if chans[0] != nil && (type == 1 || type == 3 || type == 5 || type == 8 || type == 9) {
-                    continue   // маску не прочитать — лучше без эффекта, чем на весь слой
+                } else if chans[0] != nil || type == 27 || type == 33 || type == 34 {
+                    // Маску не прочитать — лучше без эффекта, чем на весь слой
+                    out.notes.append(tr("маска эффекта «%@» не читается — эффект пропущен", name))
+                    continue
                 }
             }
             out.fx.append(fx)
@@ -376,9 +572,34 @@ enum WEEffects {
         return out
     }
 
+    /// Проекция единичного квадрата в четырёхугольник (Хекберт) и обратная к ней — 9 чисел по строкам.
+    static func invHomography(_ q: [(Double, Double)]) -> [Double]? {
+        guard q.count == 4 else { return nil }
+        let (x0, y0) = q[0], (x1, y1) = q[1], (x2, y2) = q[2], (x3, y3) = q[3]
+        let sx = x0 - x1 + x2 - x3, sy = y0 - y1 + y2 - y3
+        var a, b, c, d, e, f, g, h: Double
+        if abs(sx) < 1e-9 && abs(sy) < 1e-9 {
+            a = x1 - x0; b = x2 - x1; c = x0; d = y1 - y0; e = y2 - y1; f = y0; g = 0; h = 0
+        } else {
+            let dx1 = x1 - x2, dx2 = x3 - x2, dy1 = y1 - y2, dy2 = y3 - y2
+            let den = dx1 * dy2 - dx2 * dy1
+            guard abs(den) > 1e-12 else { return nil }
+            g = (sx * dy2 - dx2 * sy) / den; h = (dx1 * sy - sx * dy1) / den
+            a = x1 - x0 + g * x1; b = x3 - x0 + h * x3; c = x0
+            d = y1 - y0 + g * y1; e = y3 - y0 + h * y3; f = y0
+        }
+        // Обратная матрица [[a b c] [d e f] [g h 1]] через присоединённую
+        let A = e - f * h, B = c * h - b, C = b * f - c * e
+        let D = f * g - d, E = a - c * g, F = c * d - a * f
+        let G = d * h - e * g, H = b * g - a * h, I = a * e - b * d
+        let det = a * A + b * D + c * G
+        guard abs(det) > 1e-12 else { return nil }
+        return [A, B, C, D, E, F, G, H, I].map { $0 / det }
+    }
+
     /// Собирает каналы нескольких текстур WE в один RGBA-буфер (не больше 1024 px) и сжимает.
     /// Формат .fxm: «LWFX», u32 ширина, u32 высота, затем RGBA8, всё после заголовка — LZFSE.
-    static func packMask(_ chans: [(String, [Int])?], defaults: [UInt8], load: TexLoader) -> Data? {
+    static func packMask(_ chans: [(String, Int)?], defaults: [UInt8], load: TexLoader) -> Data? {
         var imgs: [String: CGImage] = [:]
         for c in chans.compactMap({ $0 }) where imgs[c.0] == nil {
             guard let i = load(c.0) else { return nil }
@@ -402,7 +623,7 @@ enum WEEffects {
         var px = [UInt8](repeating: 0, count: w * h * 4)
         for ch in 0..<4 {
             if let c = chans[ch], let pl = planes[c.0] {
-                let src = c.1.first ?? 0
+                let src = c.1
                 for i in 0..<(w * h) { px[i * 4 + ch] = pl[i * 4 + src] }
             } else {
                 for i in 0..<(w * h) { px[i * 4 + ch] = defaults[ch] }

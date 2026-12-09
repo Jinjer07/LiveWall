@@ -369,7 +369,7 @@ enum WESceneConverter {
     }
 
     /// Версия конвертера. Сцены, сделанные старой версией, пересобираются из Мастерской (см. upgradeScenes).
-    static let version = 2
+    static let version = 3
 
     /// Источник файлов: scene.pkg или распакованная папка проекта.
     struct Source {
@@ -416,6 +416,34 @@ enum WESceneConverter {
         return String(format: "#%02x%02x%02x", h(c[0]), h(c[1]), h(c[2]))
     }
 
+    /// {"user": "имя"} или {"user": {"name": "имя", "condition": "4"}} → условие видимости.
+    static func cond(_ v: Any?) -> SceneCond? {
+        guard let d = v as? [String: Any], let u = d["user"] else { return nil }
+        if let s = u as? String, !s.isEmpty { return SceneCond(prop: s) }
+        if let ud = u as? [String: Any], let n = ud["name"] as? String {
+            let c = ud["condition"]
+            return SceneCond(prop: n, equals: (c as? String) ?? (c as? NSNumber)?.stringValue)
+        }
+        return nil
+    }
+    /// {"user": "имя", "value": …} → имя свойства обоев, к которому привязано значение.
+    static func userProp(_ v: Any?) -> String? {
+        guard let d = v as? [String: Any] else { return nil }
+        return d["user"] as? String
+    }
+    /// Скрипты SceneScript объекта: {"script": "…", "scriptproperties": {…}, "value": …} у свойства.
+    static func scriptsOf(_ obj: [String: Any]) -> [SceneScriptSrc] {
+        var out: [SceneScriptSrc] = []
+        for key in ["alpha", "visible", "text", "origin", "scale", "angles", "color"] {
+            guard let d = obj[key] as? [String: Any], let src = d["script"] as? String, !src.isEmpty else { continue }
+            var props: String? = nil
+            if let sp = d["scriptproperties"], JSONSerialization.isValidJSONObject(sp),
+               let data = try? JSONSerialization.data(withJSONObject: sp) { props = String(data: data, encoding: .utf8) }
+            out.append(SceneScriptSrc(key: key, src: src, props: props))
+        }
+        return out
+    }
+
     static func files(in folder: URL) -> (pkg: URL, scene: String) {
         let project = (try? JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("project.json")))) as? [String: Any]
         let scene = project?["file"] as? String ?? "scene.json"
@@ -440,8 +468,22 @@ enum WESceneConverter {
         }
         var doc = SceneDoc()
         doc.weConv = version
+        if let pj = (try? JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("project.json")))) as? [String: Any],
+           let props = (pj["general"] as? [String: Any])?["properties"] as? [String: Any] {
+            var d: [String: PropertyValue] = [:]
+            for (k, v) in props {
+                guard let v = (v as? [String: Any])?["value"] else { continue }
+                if let b = v as? Bool, CFGetTypeID(v as CFTypeRef) == CFBooleanGetTypeID() { d[k] = .bool(b) }
+                else if let n = v as? NSNumber { d[k] = .number(n.doubleValue) }
+                else if let s = v as? String { d[k] = .string(s) }
+            }
+            if !d.isEmpty { doc.propDefaults = d }
+        }
         var extraFiles: [String: Data] = [:]
-        let loadTex: WEEffects.TexLoader = { name in src.data("materials/\(name).tex").flatMap { try? WETexture.decode($0, mask: true) } }
+        // Маски лежат в materials/masks/; бывает, что эффект ссылается на чужую маску без папки
+        let loadTex: WEEffects.TexLoader = { name in
+            (src.data("materials/\(name).tex") ?? src.data("materials/masks/\(name).tex")).flatMap { try? WETexture.decode($0, mask: true) }
+        }
         doc.width = W; doc.height = H
         doc.background = hex(vec(general["clearcolor"]).isEmpty ? [0, 0, 0] : vec(general["clearcolor"]))
         var autoSize = (general["orthogonalprojection"] as? [String: Any])?["auto"] as? Bool ?? false
@@ -452,9 +494,45 @@ enum WESceneConverter {
         let objects = scene["objects"] as? [[String: Any]] ?? []
         var texIndex = 0
         var particleIndex: [ParticlePreset: Int] = [:]   // один слой на вид частиц
+        var sounds: [SceneSound] = []
         for obj in objects {
-            if bool(obj["visible"]) == false { continue }
+            // Видимость: «visible»: false — объект выключен; {"user": …} — зависит от свойства обоев
+            let showIf = cond(obj["visible"])
+            if showIf == nil && bool(obj["visible"]) == false { continue }
             let name = (obj["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Layer"
+            let kind = WEObjectKind.of(obj, model: (obj["image"] as? String).flatMap { src.json($0) })
+            let scripts = scriptsOf(obj)
+            let alphaProp = userProp(obj["alpha"]), colorProp = userProp(obj["color"])
+            func bindings(_ l: inout SceneLayer) {
+                l.showIf = showIf
+                if !scripts.isEmpty { l.scripts = scripts }
+                l.alphaProp = alphaProp; l.colorProp = colorProp
+            }
+            switch kind.support {
+            case .unsupported:
+                notes.append(tr("объект «%@» (%@) не переносится", name, kind.rawValue)); continue
+            case .noop: continue
+            default: break
+            }
+            // Звук: файлы копируются в папку сцены, громкость может быть привязана к свойству обоев
+            if kind == .sound {
+                let files = (obj["sound"] as? [Any] ?? [obj["sound"] as Any]).compactMap { $0 as? String }
+                var copied: [String] = []
+                for f in files {
+                    guard let d = src.data(f) else { continue }
+                    let fn = String(format: "sound-%02d-", sounds.count + 1) + (f as NSString).lastPathComponent
+                    extraFiles[fn] = d; copied.append(fn)
+                }
+                if !copied.isEmpty {
+                    let mode = (obj["playbackmode"] as? String ?? "loop").lowercased()
+                    sounds.append(SceneSound(files: copied, volume: num(obj["volume"]) ?? 1,
+                                             mode: mode == "random" ? "random" : (mode == "single" ? "single" : "loop"),
+                                             volumeProp: userProp(obj["volume"]), showIf: showIf))
+                } else {
+                    notes.append(tr("звук «%@» пропущен", name))
+                }
+                continue
+            }
             let origin = vec(obj["origin"])
             let scale = vec(obj["scale"])
             let angles = vec(obj["angles"])
@@ -466,13 +544,14 @@ enum WESceneConverter {
             // Частицы
             if let particlePath = obj["particle"] as? String {
                 var (l, preset) = particleLayer(name: name, path: particlePath, json: src.json(particlePath))
-                if let i = particleIndex[preset] {
+                if let i = particleIndex[preset], showIf == nil, doc.layers[i].showIf == nil {
                     doc.layers[i].pCount = min(preset == .rain ? 700 : 400, doc.layers[i].pCount + l.pCount / 3)
                     continue
                 }
                 if particleIndex.count >= 3 { continue }
                 l.x = x; l.y = y
                 l.parallax = parallax
+                bindings(&l)
                 particleIndex[preset] = doc.layers.count
                 doc.layers.append(l)
                 continue
@@ -506,6 +585,7 @@ enum WESceneConverter {
                 l.opacity = num(obj["alpha"]) ?? 1
                 l.x = x; l.y = y
                 l.parallax = parallax
+                bindings(&l)
                 doc.layers.append(l)
                 continue
             }
@@ -515,18 +595,43 @@ enum WESceneConverter {
                 if obj["sound"] != nil { notes.append(tr("звук «%@» пропущен", name)) }
                 continue
             }
-            // Служебные слои WE: постобработка всего экрана — пропускаем; сплошной слой — заливка
-            if modelPath.hasPrefix("models/util/") {
-                if modelPath.contains("solid") {
-                    var l = SceneLayer(name: name, kind: .color)
-                    let c = vec(obj["color"])
-                    l.tint = hex(c.isEmpty ? [0, 0, 0] : c)
-                    l.x = x; l.y = y; l.opacity = num(obj["alpha"]) ?? 1
+            // Служебные слои WE: сплошная заливка; слой постобработки — эффекты ко всему, что под ним
+            if kind == .solidLayer || (modelPath.hasPrefix("models/util/") && kind != .fullscreenLayer && kind != .composeLayer) {
+                var l = SceneLayer(name: name, kind: .color)
+                let c = vec(obj["color"])
+                l.tint = hex(c.isEmpty ? [0, 0, 0] : c)
+                l.x = x; l.y = y; l.opacity = num(obj["alpha"]) ?? 1
+                let sz = vec(obj["size"])
+                l.width = (sz.count >= 2 ? sz[0] : W) * (scale.first ?? 1)
+                l.height = (sz.count >= 2 ? sz[1] : H) * (scale.count > 1 ? scale[1] : 1)
+                bindings(&l)
+                doc.layers.append(l)
+                continue
+            }
+            if kind == .fullscreenLayer || kind == .composeLayer {
+                let effects = obj["effects"] as? [[String: Any]] ?? []
+                guard !effects.isEmpty else { continue }       // пустой разделитель
+                var l = SceneLayer(name: name, kind: .image)
+                l.post = true
+                if kind == .fullscreenLayer {
+                    l.x = 0.5; l.y = 0.5; l.width = W; l.height = H
+                } else {
                     let sz = vec(obj["size"])
+                    l.x = x; l.y = y
                     l.width = (sz.count >= 2 ? sz[0] : W) * (scale.first ?? 1)
                     l.height = (sz.count >= 2 ? sz[1] : H) * (scale.count > 1 ? scale[1] : 1)
-                    doc.layers.append(l)
                 }
+                l.opacity = num(obj["alpha"]) ?? 1
+                texIndex += 1
+                let file = String(format: "layer-%02d.post", texIndex)
+                let fx = WEEffects.convert(effects, layerFile: file, texAspect: l.width / max(1, l.height), load: loadTex)
+                for (k, v) in fx.files { extraFiles[k] = v }
+                notes += fx.notes
+                reportEffects(effects.enumerated().filter { !fx.handled.contains($0.offset) }.map(\.element), notes: &notes)
+                guard !fx.fx.isEmpty else { continue }
+                l.fx = fx.fx
+                bindings(&l)
+                doc.layers.append(l)
                 continue
             }
             guard let model = src.json(modelPath) else { notes.append(tr("нет модели %@", modelPath)); continue }
@@ -618,13 +723,14 @@ enum WESceneConverter {
             // Фон (первый слой на весь экран) — без параллакса, но чуть крупнее, чтобы не было краёв
             if doc.layers.isEmpty && dispW >= W * 0.95 { parallax = parallaxOn ? max(parallax, 0.15) : 0 }
             l.parallax = parallax
-            // Режим смешивания слоя WE (colorBlendMode) и материала
-            switch Int(num(obj["colorBlendMode"]) ?? 0) {
-            case 1, 2, 3, 4: l.blend = "multiply"
-            case 5, 6: l.blend = "screen"
-            case 7, 8, 9, 10: l.blend = "add"
-            default:
-                if (pass["blending"] as? String) == "additive" { l.blend = "add" }
+            // Режим смешивания слоя WE (colorBlendMode — те же 0…32, что у эффектов) и материала
+            let bm = Int(num(obj["colorBlendMode"]) ?? 0)
+            switch bm {
+            case 0: if (pass["blending"] as? String) == "additive" { l.blend = "add" }
+            case 2: l.blend = "multiply"
+            case 7: l.blend = "screen"
+            case 9, 31: l.blend = "add"
+            default: l.weBlend = bm      // остальные — точной формулой WE поверх того, что уже нарисовано
             }
             // Световые слои-спрайты (капли, блики) — мягкие края, чтобы не было видно прямоугольников
             if (l.blend == "add" || l.blend == "screen") && dispW < W * 0.9 { l.feather = 0.25 }
@@ -637,36 +743,36 @@ enum WESceneConverter {
                 l.puppetAnim = pz.anim; l.puppetRate = pz.rate
                 l.width = Double(pz.w); l.height = Double(pz.h)
             }
+            bindings(&l)
             let effects = obj["effects"] as? [[String: Any]] ?? []
             let fx = WEEffects.convert(effects, layerFile: file, texAspect: Double(img.width) / Double(max(1, img.height)), load: loadTex)
             if !fx.fx.isEmpty { l.fx = fx.fx }
             for (k, v) in fx.files { extraFiles[k] = v }
-            applyEffects(effects.enumerated().filter { !fx.handled.contains($0.offset) }.map(\.element), to: &l, notes: &notes)
+            notes += fx.notes
+            reportEffects(effects.enumerated().filter { !fx.handled.contains($0.offset) }.map(\.element), notes: &notes)
             doc.layers.append(l)
         }
+        if !sounds.isEmpty { doc.sounds = sounds }
         if doc.layers.isEmpty && backgroundVideo == nil { throw LWError(tr("в сцене не нашлось слоёв, которые можно перенести")) }
         var seen = Set<String>()
         notes = notes.filter { seen.insert($0).inserted }
         return Result(doc: doc, images: images, animated: animated, backgroundVideo: backgroundVideo, notes: notes, files: extraFiles)
     }
 
-    private static func applyEffects(_ effects: [[String: Any]], to l: inout SceneLayer, notes: inout [String]) {
+    /// Эффекты, которые не переносятся (по таблице WECompat): слой остаётся как есть, в отчёт — название.
+    private static func reportEffects(_ effects: [[String: Any]], notes: inout [String]) {
         for e in effects {
-            if bool(e["visible"]) == false { continue }
-            let f = (e["file"] as? String ?? "").lowercased()
-            // Эффекты движения с масками переносит WEEffects; сюда попадают остальные.
-            // Волну на весь слой больше не ставим: в WE они действуют только внутри маски,
-            // а волна на весь слой заставляла «плыть» всю картинку.
-            let masked = ((e["passes"] as? [[String: Any]])?.first?["textures"] as? [Any])?.contains { ($0 as? String)?.hasPrefix("masks/") == true } ?? false
-            if f.contains("audio") {
-                l.audioPulse = 0.08
-            } else if (f.contains("glow") || f.contains("bloom") || f.contains("shine")) && !masked {
-                l.glowEnabled = true; l.glowIntensity = 0.45; l.glowRadius = 5
-            } else if f.contains("tint") || f.contains("color") {
-                // цветокоррекция WE — оставляем оригинальные цвета
-            } else if !f.isEmpty {
-                let n = (f.split(separator: "/").dropFirst().first).map(String.init) ?? f
-                if !notes.contains(where: { $0.contains(n) }) { notes.append(tr("эффект «%@» не переносится", n)) }
+            if let v = WEValue.numbers(e["visible"]).first, v == 0 { continue }
+            let file = e["file"] as? String ?? ""
+            let name = WECompat.effectName(file)
+            let label: String
+            if name == "workshop" {
+                // effects/workshop/<id>/<имя>/effect.json — эффект автора со своим шейдером
+                let parts = file.split(separator: "/")
+                label = parts.count >= 4 ? String(parts[3]).replacingOccurrences(of: "_", with: " ") : name
+                notes.append(tr("эффект автора «%@» (свой шейдер) не переносится", label))
+            } else {
+                notes.append(tr("эффект «%@» не переносится", name))
             }
         }
     }

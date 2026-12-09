@@ -2,6 +2,25 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
+## [1.10.0] — 2026-12-09
+
+### Added
+- **A general importer for Wallpaper Engine wallpapers.** Every Workshop item is now classified by project type (scene, video, web, preset, Windows application), scene object kind (image, puppet, solid, fullscreen and compose layers, text, particles, sound, light, 3D model) and effect, each with a support level. What can't be carried over is listed in the import notes with the reason. The full table is in docs/wallpaper-engine.md.
+- **44 built-in WE effects are read from a catalog** of their real default parameters, combos and mask slots (tools/we_catalog.py builds it from WE's assets folder; no WE assets ship with LiveWall). Scenes store only the values the author changed, so effects with default settings no longer come out wrong.
+- **About 35 effects are drawn on Metal**, up from 8: tint, scroll, transform, twirl, skew, fisheye, iris, cloud motion, perspective, refraction, depth parallax, chromatic aberration, color pulse, film grain, shine, god rays, blur, color key, nitro, clouds, shimmer, blend, edge detection, VHS, glitter, local contrast, water caustics and others, with all 33 WE blend modes.
+- **Post-processing layers** (fullscreen and compose layers) apply their effects to everything under them, as in WE.
+- **Exact layer blend modes.** All 33 WE layer blend modes are drawn with WE's formulas (overlay, soft light, color dodge, hue and so on), not only normal, add, screen and multiply.
+- **SceneScript.** Scripts that drive a layer's visibility, opacity, text, position, scale, rotation or color run in JavaScriptCore: clocks, automatic day/night switching and similar.
+- **Scene properties.** Settings the author exposed in WE (for example “Version: Day / Night / Automatic”) appear in the wallpaper settings in LiveWall and control visibility, opacity, color and sound volume of the layers bound to them.
+- **Sound in scenes.** Music and ambient sound play with WE's loop, random and single modes and follow LiveWall's volume and mute.
+
+### Fixed
+- **“Death Note – Teru Mikami” was filled with solid green.** Its tint effect uses WE's “tint” blend mode, which LiveWall ignored. The manga panels are now tinted green and scroll as in WE.
+
+### Notes
+- Not carried over yet: author shader effects (effects/workshop), 3D models and lights, xray, reflection, cursor ripple, fluid simulation, fire, light shafts, gradient blend, effects that read another layer. WE particle systems are still replaced by the closest LiveWall preset.
+- Imported Workshop scenes are rebuilt automatically on the next launch.
+
 ## [1.9.1] — 2026-12-09
 
 ### Fixed

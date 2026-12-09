@@ -10,6 +10,33 @@ struct SceneDoc: Codable, Equatable {
     var ambientPrecip: Bool? = nil    // осадки по погоде
     var weConv: Int? = nil            // версия конвертера Wallpaper Engine, которой сделана сцена
     var layers: [SceneLayer] = []
+    var sounds: [SceneSound]? = nil   // музыка и звуки сцены Wallpaper Engine (играет Metal)
+    var propDefaults: [String: PropertyValue]? = nil   // значения свойств обоев WE по умолчанию (для привязок)
+}
+
+/// Условие видимости из Wallpaper Engine: слой виден, когда свойство обоев равно значению
+/// (combo «Version: Day/Night/Automatic») или включено (bool без значения).
+struct SceneCond: Codable, Equatable {
+    var prop: String
+    var equals: String? = nil
+}
+
+/// Скрипт SceneScript (JavaScript) Wallpaper Engine, который вычисляет свойство слоя каждый кадр:
+/// alpha, visible, text, origin, scale, angles, color. Выполняется в JavaScriptCore (SceneScriptHost).
+struct SceneScriptSrc: Codable, Equatable {
+    var key: String
+    var src: String
+    var props: String? = nil      // JSON значений scriptProperties, заданных автором
+}
+
+/// Звук сцены Wallpaper Engine: один или несколько файлов, громкость, режим (loop — по кругу,
+/// random — случайный из списка, single — один раз). volumeProp — свойство обоев с громкостью.
+struct SceneSound: Codable, Equatable {
+    var files: [String]
+    var volume: Double = 1
+    var mode: String = "loop"
+    var volumeProp: String? = nil
+    var showIf: SceneCond? = nil
 }
 
 /// Эффект слоя, перенесённый из Wallpaper Engine: смещение картинки (волны, тряска, колыхание листвы,
@@ -18,7 +45,7 @@ struct SceneDoc: Codable, Equatable {
 struct SceneFX: Codable, Equatable {
     var type: String
     var mask: String? = nil
-    var p: [Double] = []      // до 12 параметров эффекта
+    var p: [Double] = []      // до 16 параметров эффекта, последним — номер типа
 }
 
 struct SceneLayer: Codable, Identifiable, Equatable {
@@ -66,6 +93,15 @@ struct SceneLayer: Codable, Identifiable, Equatable {
     var puppetAtlas: String? = nil
     var puppetAnim: Int? = nil
     var puppetRate: Double? = nil
+    // Привязки Wallpaper Engine: видимость по свойству обоев, свойства-источники для прозрачности и цвета,
+    // скрипты SceneScript. post — слой постобработки (эффекты применяются ко всему, что под ним, в рамке слоя).
+    var showIf: SceneCond? = nil
+    var alphaProp: String? = nil
+    var colorProp: String? = nil
+    var scripts: [SceneScriptSrc]? = nil
+    var post: Bool? = nil
+    var weBlend: Int? = nil         // режим смешивания слоя WE (0…32), если его нет среди обычных
+    var weParticle: String? = nil   // система частиц WE (JSON, см. WEParticles)
 
     // Цветокоррекция
     var hue: Double = 0

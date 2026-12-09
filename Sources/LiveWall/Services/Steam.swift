@@ -48,6 +48,7 @@ enum WEProject {
     static func makeItem(folder: URL) throws -> WallpaperItem {
         guard let j = readJSON(folder), let info = info(folder: folder) else { throw LWError(tr("нет project.json")) }
         guard info.supported else {
+            if let r = WEProjectKind.of(j).reason { throw LWError(r) }
             throw LWError(tr("тип «%@» не поддерживается", info.type))
         }
         let isWorkshop = folder.path.contains("/workshop/content/")
@@ -94,7 +95,7 @@ enum WEProject {
             return WallpaperItem(id: UUID().uuidString, title: info.title, type: out.type, folder: dest.path,
                                  entry: out.entry, preview: preview, tags: tags, source: .steam,
                                  workshopID: isWorkshop ? info.workshopID : nil,
-                                 properties: DefaultProps.forType(out.type))
+                                 properties: DefaultProps.forType(out.type) + (out.type == .scene ? sceneProperties(j) : []))
         }
 
         let t: WallpaperType = info.type == "video" ? .video : .web
@@ -107,6 +108,12 @@ enum WEProject {
                              source: .steam,
                              workshopID: isWorkshop ? info.workshopID : nil,
                              properties: props)
+    }
+
+    /// Свойства сцены WE, которые LiveWall умеет применять: те, к которым привязаны видимость, прозрачность,
+    /// цвет слоёв, громкость звука и скрипты (например «Version: Day/Night/Automatic»). Цвет схемы не нужен.
+    static func sceneProperties(_ j: [String: Any]) -> [WallpaperProperty] {
+        properties(j).filter { $0.key.lowercased() != "schemecolor" }
     }
 
     static let knownLabels: [String: String] = [
@@ -427,8 +434,16 @@ extension SteamService {
                     try fm.moveItem(at: folder, to: old)
                     do { try fm.moveItem(at: tmp, to: folder) } catch { try? fm.moveItem(at: old, to: folder); throw error }
                     try? fm.removeItem(at: old)
+                    let weProps = WEProject.readJSON(src).map { WEProject.sceneProperties($0) } ?? []
                     await MainActor.run {
                         if LeakProbe.enabled { NSLog("LW scene upgrade %@", item.title) }
+                        // Новые свойства сцены (например, «Day/Night») — к уже настроенным обоям, не трогая старые
+                        let lib = AppState.shared.library
+                        if var cur = lib.items.first(where: { $0.id == item.id }) {
+                            let have = Set(cur.properties.map(\.key))
+                            let add = weProps.filter { !have.contains($0.key) }
+                            if !add.isEmpty { cur.properties += add; lib.update(cur) }
+                        }
                         AppState.shared.engine.reload(itemID: item.id)
                     }
                 } catch {

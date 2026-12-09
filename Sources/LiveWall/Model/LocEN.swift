@@ -647,5 +647,12 @@ LiveWall ставит стоп-кадр текущих обоев системн
 Экран блокировки ||| Lock screen
 LiveWall ставит стоп-кадр текущих обоев системной картинкой рабочего стола — её macOS показывает на экране блокировки. Если выключить, вернётся картинка, которая стояла до LiveWall. ||| LiveWall sets a still frame of the current wallpaper as the system desktop picture, which macOS shows on the lock screen. Turn it off to get back the picture you had before LiveWall.
 Обои на экране блокировки ||| Wallpaper on lock screen
+маска эффекта «%@» не читается — эффект пропущен ||| mask of effect “%@” can’t be read — effect skipped
+у слоя больше %@ эффектов — лишние пропущены ||| layer has more than %@ effects — the rest are skipped
+неизвестный тип проекта ||| unknown project type
+эффект автора «%@» (свой шейдер) не переносится ||| author effect “%@” (custom shader) isn’t carried over
+эффект «%@» смешивает с другим слоем — не переносится ||| effect “%@” blends with another layer — not carried over
+это программа для Windows (.exe) — на Mac её не запустить ||| this is a Windows program (.exe) — it can’t run on a Mac
+объект «%@» (%@) не переносится ||| object “%@” (%@) isn’t carried over
 """#
 }
