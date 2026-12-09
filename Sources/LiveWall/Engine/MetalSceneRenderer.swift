@@ -1,5 +1,6 @@
 import AppKit
 import Metal
+import simd
 import QuartzCore
 import CoreText
 import ImageIO
@@ -483,6 +484,8 @@ fragment float4 meshF(QOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
     return tex.sample(sm, in.uv);
 }
 
+\(weModelMSL)
+
 struct PIn { packed_float2 p; float s; float a; float m; };
 struct PU { float4 res; float4 c1; float4 c2; };         // res.xy; c1.rgb + shape; c2.rgb + useTex
 struct POut { float4 pos [[position]]; float size [[point_size]]; float a; float m; };
@@ -563,6 +566,8 @@ fragment float4 wpRF(WPOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
 private struct QuadV { var a: SIMD4<Float>; var b: SIMD4<Float> }
 private struct QuadF { var tint: SIMD4<Float>; var wave: SIMD4<Float>; var hsbo: SIMD4<Float>; var misc: SIMD4<Float>; var texel: SIMD4<Float> }
 private struct PU { var res: SIMD4<Float>; var c1: SIMD4<Float>; var c2: SIMD4<Float> }
+private struct MdlU { var mvp: simd_float4x4; var model: simd_float4x4; var eye: SIMD4<Float>; var tint: SIMD4<Float>; var mat: SIMD4<Float> }
+private struct LitU { var rect: SIMD4<Float>; var mat: SIMD4<Float> }
 
 /// Общие для всех экранов объекты Metal: устройство, очередь, конвейеры.
 @MainActor
@@ -583,6 +588,10 @@ private final class MetalShared {
     private(set) var wpNormal: MTLRenderPipelineState? = nil
     private(set) var wpAdd: MTLRenderPipelineState? = nil
     private(set) var wpRefract: MTLRenderPipelineState? = nil
+    private(set) var model: MTLRenderPipelineState? = nil
+    private(set) var lit: MTLRenderPipelineState? = nil
+    private(set) var depthOn: MTLDepthStencilState? = nil
+    private(set) var depthRead: MTLDepthStencilState? = nil
 
     private init?() {
         guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { return nil }
@@ -599,6 +608,20 @@ private final class MetalShared {
             wpAdd = try Self.pipeline(d, lib, "wpV", "wpF", "add")
             wpRefract = try Self.pipeline(d, lib, "wpV", "wpRF", "normal")
             quadFB = try Self.pipeline(d, lib, "quadV", "quadFB", "replace")
+            lit = try Self.pipeline(d, lib, "quadV", "litF", "replace")
+            let md = MTLRenderPipelineDescriptor()
+            md.vertexFunction = lib.makeFunction(name: "mdlV"); md.fragmentFunction = lib.makeFunction(name: "mdlF")
+            md.depthAttachmentPixelFormat = .depth32Float
+            let mc = md.colorAttachments[0]!
+            mc.pixelFormat = .bgra8Unorm; mc.isBlendingEnabled = true
+            mc.sourceRGBBlendFactor = .one; mc.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            mc.sourceAlphaBlendFactor = .one; mc.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            model = try d.makeRenderPipelineState(descriptor: md)
+            let dd = MTLDepthStencilDescriptor()
+            dd.depthCompareFunction = .lessEqual; dd.isDepthWriteEnabled = true
+            depthOn = d.makeDepthStencilState(descriptor: dd)
+            dd.isDepthWriteEnabled = false
+            depthRead = d.makeDepthStencilState(descriptor: dd)
             fxFB = try Self.pipeline(d, lib, "quadV", "fxFB", "replace")
             let rd = MTLRenderPipelineDescriptor()
             rd.vertexFunction = lib.makeFunction(name: "quadV"); rd.fragmentFunction = lib.makeFunction(name: "rayF")
@@ -720,6 +743,20 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     }
     private var puppets: [String: Puppet] = [:]
     private var puppetLoading: Set<String> = []
+
+    /// 3D-модель WE: части (буферы вершин и индексов, текстура) и готовая картинка слоя.
+    /// Модель неподвижна, поэтому рисуется заново, только когда меняется размер экрана или свет.
+    private final class Model3D {
+        struct Part { let verts: MTLBuffer; let index: MTLBuffer; let count: Int; let tex: String?; let translucent: Bool }
+        let parts: [Part]
+        var target: MTLTexture?
+        var depth: MTLTexture?
+        var key = ""
+        init(parts: [Part]) { self.parts = parts }
+    }
+    private var models: [String: Model3D] = [:]
+    private var modelLoading: Set<String> = []
+    private var litCache: [String: (key: String, tex: MTLTexture)] = [:]
 
     // Привязки и скрипты Wallpaper Engine: значения свойств обоев, результаты SceneScript по слоям
     private var propValues: [String: PropertyValue] = [:]
@@ -995,6 +1032,17 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
             guard let L = effective(L0) else { continue }      // скрытого персонажа не рисуем
             if let t = renderPuppet(L, cb: cb) { puppetTex[L.id] = t }
         }
+        // 3D-модели — в свои текстуры слоёв (готовая картинка переиспользуется, пока не меняется свет)
+        for L0 in scene.layers where L0.kind == .image && L0.model != nil {
+            guard let L = effective(L0) else { continue }
+            if let t = renderModel(L, cb: cb) { puppetTex[L.id] = t }
+        }
+        // Слои с картой нормалей под светом сцены
+        var litOut: [String: Tex] = [:]
+        for L0 in scene.layers where L0.kind == .image && L0.normalMap != nil && L0.shaders == nil {
+            guard let L = effective(L0), let t = L.file.flatMap({ texture($0) }) else { continue }
+            if let lt = litTexture(L, t, cb: cb) { litOut[L.id] = lt }
+        }
         frameDT = dt
         refractSrc = nil; drawnSinceCopy = true
         // Эффекты авторов: свои проходы над картинкой слоя, результат рисуется вместо неё
@@ -1015,7 +1063,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
             else if let pt = puppetTex[L.id] { t = Tex(t: pt, w: pt.width, h: pt.height) }
             else { t = L.file.flatMap { texture($0) } }
             guard let t else { continue }
-            let X = xform(L, L.puppet != nil ? L.width : Double(t.w), L.puppet != nil ? L.height : Double(t.h))
+            let X = xform(L, (L.puppet != nil || L.model != nil) ? L.width : Double(t.w), (L.puppet != nil || L.model != nil) ? L.height : Double(t.h))
             if let r = renderRays(L, t, X, pixelScale: pxk, cb: cb) { layerRays[L.id] = r }
         }
         let rp = MTLRenderPassDescriptor()
@@ -1049,13 +1097,14 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
                     }
                 } else if let so = shaderOut[L.id] {
                     // Размер слоя — как у исходной картинки (результат эффекта может быть уменьшен)
-                    let w = L.puppet != nil ? L.width : Double(L.file.flatMap { texture($0)?.w } ?? so.width)
-                    let h = L.puppet != nil ? L.height : Double(L.file.flatMap { texture($0)?.h } ?? so.height)
+                    let w = (L.puppet != nil || L.model != nil) ? L.width : Double(L.file.flatMap { texture($0)?.w } ?? so.width)
+                    let h = (L.puppet != nil || L.model != nil) ? L.height : Double(L.file.flatMap { texture($0)?.h } ?? so.height)
                     drawSprite(enc, L, Tex(t: so, w: so.width, h: so.height), w, h, Self.hex(L.tint), rays: layerRays[L.id])
                 } else if let pt = puppetTex[L.id] {
-                    drawSprite(enc, L, Tex(t: pt, w: pt.width, h: pt.height), L.width, L.height, Self.hex(L.tint), rays: layerRays[L.id])
+                    let tint = L.model != nil ? SIMD4<Float>(1, 1, 1, 1) : Self.hex(L.tint)   // цвет модели уже учтён при рисовании
+                    drawSprite(enc, L, Tex(t: pt, w: pt.width, h: pt.height), L.width, L.height, tint, rays: layerRays[L.id])
                 } else if let file = L.file, let t = texture(file) {
-                    drawSprite(enc, L, t, Double(t.w), Double(t.h), Self.hex(L.tint), rays: layerRays[L.id])
+                    drawSprite(enc, L, litOut[L.id] ?? t, Double(t.w), Double(t.h), Self.hex(L.tint), rays: layerRays[L.id])
                 }
             case .color:
                 drawSprite(enc, L, nil, L.width, L.height, Self.hex(L.tint))
@@ -1628,6 +1677,169 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         enc.drawIndexedPrimitives(type: .triangle, indexCount: pz.mesh.tris.count, indexType: .uint32, indexBuffer: pz.index, indexBufferOffset: 0)
         enc.endEncoding()
         return target
+    }
+
+    // MARK: 3D-модели и свет
+
+    /// Источники света сцены для шейдера: рассеянный свет, число источников и до 8 источников по 4 строки.
+    private func lightBuffer() -> (buf: [SIMD4<Float>], key: String) {
+        let amb = scene.ambientColor ?? [0.2, 0.2, 0.2]
+        var b: [SIMD4<Float>] = [SIMD4(Float(amb.first ?? 0.2), Float(amb.count > 1 ? amb[1] : 0.2), Float(amb.count > 2 ? amb[2] : 0.2),
+                                       scene.camera?.ortho == false ? 0 : 1), .zero]
+        var n = 0, key = "\(amb)"
+        func v3(_ a: [Double], _ d: SIMD3<Float>) -> SIMD3<Float> { a.count >= 3 ? SIMD3(Float(a[0]), Float(a[1]), Float(a[2])) : d }
+        for li in scene.lights ?? [] where n < 8 {
+            if let c = li.showIf, !condOK(c) { continue }
+            let type: Float = li.kind == "directional" ? 2 : (li.kind == "spot" ? 1 : 0)
+            let col = v3(li.color, SIMD3(1, 1, 1)) * Float(li.intensity)
+            b.append(SIMD4(v3(li.origin, .zero), type))
+            b.append(SIMD4(v3(li.direction, SIMD3(0, 0, -1)), Float(cos(li.inner))))
+            b.append(SIMD4(col, Float(li.radius)))
+            b.append(SIMD4(Float(cos(li.outer)), Float(li.exponent), 0, 0))
+            key += "|\(n)"; n += 1
+        }
+        b[1] = SIMD4(Float(bitPattern: UInt32(n)), 0, 0, 0)
+        while b.count < 2 + 32 { b.append(.zero) }
+        return (b, key)
+    }
+
+    private func renderModel(_ L: SceneLayer, cb: MTLCommandBuffer) -> MTLTexture? {
+        guard let m = L.model, let pipe = gpu.model, let dOn = gpu.depthOn, let dRead = gpu.depthRead else { return nil }
+        guard let mz = models[L.id] else { loadModel(L.id, m.mdl); return nil }
+        let sw = scene.width, sh = scene.height
+        let k = min(1, min(2560 / sw, Double(S * DPR)))
+        let tw = max(1, Int(sw * k)), th = max(1, Int(sh * k))
+        let lights = lightBuffer()
+        // Текстуры частей грузятся в фоне: пока какой-то нет, кадр не считается готовым
+        var texReady = true
+        let texs: [MTLTexture] = mz.parts.map { p in
+            guard let f = p.tex else { return gpu.white }
+            if let t = texture(f) { return t.t }
+            texReady = false; return gpu.white
+        }
+        let key = "\(tw)x\(th)|\(lights.key)|\(L.opacity)|\(L.tint)"
+        if mz.key == key, let t = mz.target { return t }
+        if mz.target?.width != tw || mz.target?.height != th {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: tw, height: th, mipmapped: false)
+            td.usage = [.renderTarget, .shaderRead]; td.storageMode = .private
+            mz.target = gpu.device.makeTexture(descriptor: td)
+            let dd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float, width: tw, height: th, mipmapped: false)
+            dd.usage = [.renderTarget]; dd.storageMode = .private
+            mz.depth = gpu.device.makeTexture(descriptor: dd)
+        }
+        guard let target = mz.target, let depth = mz.depth else { return nil }
+        // Мир → экран: ортогональная сцена — пиксели сцены (y вверх), иначе камера WE с перспективой
+        let cam = scene.camera ?? SceneCamera()
+        func v3(_ a: [Double], _ d: SIMD3<Float>) -> SIMD3<Float> { a.count >= 3 ? SIMD3(Float(a[0]), Float(a[1]), Float(a[2])) : d }
+        let viewProj: simd_float4x4
+        if cam.ortho {
+            let zr = Float(max(cam.far, 1))
+            viewProj = simd_float4x4(columns: (SIMD4(2 / Float(sw), 0, 0, 0), SIMD4(0, 2 / Float(sh), 0, 0),
+                                               SIMD4(0, 0, -0.5 / zr, 0), SIMD4(-1, -1, 0.5, 1)))
+        } else {
+            let eye = v3(cam.eye, SIMD3(0, 0, 1)), ctr = v3(cam.center, .zero), up = v3(cam.up, SIMD3(0, 1, 0))
+            let f = simd_normalize(ctr - eye), r = simd_normalize(simd_cross(f, up)), u = simd_cross(r, f)
+            let view = simd_float4x4(columns: (SIMD4(r.x, u.x, -f.x, 0), SIMD4(r.y, u.y, -f.y, 0), SIMD4(r.z, u.z, -f.z, 0),
+                                               SIMD4(-simd_dot(r, eye), -simd_dot(u, eye), simd_dot(f, eye), 1)))
+            let n = Float(max(cam.near, 0.001)), fr = Float(max(cam.far, cam.near + 1))
+            let ys = 1 / tan(Float(cam.fov) * .pi / 360), xs = ys / Float(sw / sh)
+            let proj = simd_float4x4(columns: (SIMD4(xs, 0, 0, 0), SIMD4(0, ys, 0, 0), SIMD4(0, 0, fr / (n - fr), -1), SIMD4(0, 0, n * fr / (n - fr), 0)))
+            viewProj = proj * view
+        }
+        let o = v3(m.origin, .zero), a = v3(m.angles, .zero), sc = v3(m.scale, SIMD3(1, 1, 1))
+        func rot(_ ang: Float, _ axis: SIMD3<Float>) -> simd_float4x4 { simd_float4x4(simd_quatf(angle: ang, axis: axis)) }
+        var model = matrix_identity_float4x4
+        model.columns.3 = SIMD4(o, 1)
+        model = model * rot(a.z, SIMD3(0, 0, 1)) * rot(a.y, SIMD3(0, 1, 0)) * rot(a.x, SIMD3(1, 0, 0))
+        model = model * simd_float4x4(diagonal: SIMD4(sc, 1))
+        let tint = v3(m.color, SIMD3(1, 1, 1)) * { let h = Self.hex(L.tint); return SIMD3(h.x, h.y, h.z) }()
+        var u = MdlU(mvp: viewProj * model, model: model, eye: SIMD4(v3(cam.eye, SIMD3(0, 0, 1)), 0), tint: SIMD4(tint, 1),
+                     mat: SIMD4(Float(m.roughness), Float(m.metallic), m.lit ? 1 : 0, 0))
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = target
+        rp.colorAttachments[0].loadAction = .clear
+        rp.colorAttachments[0].storeAction = .store
+        rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        rp.depthAttachment.texture = depth
+        rp.depthAttachment.loadAction = .clear; rp.depthAttachment.storeAction = .dontCare; rp.depthAttachment.clearDepth = 1
+        guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return nil }
+        enc.setRenderPipelineState(pipe)
+        enc.setFragmentSamplerState(gpu.sampler, index: 0)
+        enc.setVertexBytes(&u, length: MemoryLayout<MdlU>.stride, index: 1)
+        enc.setFragmentBytes(&u, length: MemoryLayout<MdlU>.stride, index: 1)
+        lights.buf.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 2) }
+        // Сначала непрозрачные части с записью глубины, потом полупрозрачные поверх
+        for pass in [false, true] {
+            enc.setDepthStencilState(pass ? dRead : dOn)
+            for (i, p) in mz.parts.enumerated() where p.translucent == pass {
+                enc.setVertexBuffer(p.verts, offset: 0, index: 0)
+                enc.setFragmentTexture(texs[i], index: 0)
+                enc.drawIndexedPrimitives(type: .triangle, indexCount: p.count, indexType: .uint32, indexBuffer: p.index, indexBufferOffset: 0)
+            }
+        }
+        enc.endEncoding()
+        mz.key = texReady ? key : ""
+        return target
+    }
+
+    private func loadModel(_ id: String, _ file: String) {
+        guard !modelLoading.contains(id), !failed.contains(file), let m = scene.layers.first(where: { $0.id == id })?.model else { return }
+        modelLoading.insert(id)
+        let url = base.appendingPathComponent(file), device = gpu.device
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var parts: [Model3D.Part] = []
+            for (i, p) in ((try? Data(contentsOf: url)).flatMap { WEMesh3D.parse($0) } ?? []).enumerated() where !p.idx.isEmpty {
+                var v: [SIMD4<Float>] = []
+                v.reserveCapacity(p.pos.count * 2)
+                for j in 0..<p.pos.count { v.append(SIMD4(p.pos[j], p.uv[j].x)); v.append(SIMD4(p.nrm[j], p.uv[j].y)) }
+                guard let vb = v.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }),
+                      let ib = p.idx.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }) else { continue }
+                let tex = i < m.textures.count ? m.textures[i] : m.textures.last ?? nil
+                parts.append(.init(verts: vb, index: ib, count: p.idx.count, tex: tex, translucent: i < m.translucent.count && m.translucent[i]))
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.modelLoading.remove(id)
+                    if parts.isEmpty { self.failed.insert(file); return }
+                    self.models[id] = Model3D(parts: parts)
+                    self.needFrames = max(self.needFrames, 2)
+                    if self.paused { self.scheduleNext(immediate: true) }
+                }
+            }
+        }
+    }
+
+    /// Слой с картой нормалей под светом сцены: освещённая картинка считается один раз (свет неподвижен).
+    private func litTexture(_ L: SceneLayer, _ t: Tex, cb: MTLCommandBuffer) -> Tex? {
+        guard let nf = L.normalMap, let pipe = gpu.lit, !(scene.lights ?? []).isEmpty || scene.ambientColor != nil else { return nil }
+        guard let nt = texture(nf) else { return nil }
+        let lights = lightBuffer()
+        let key = "\(t.w)x\(t.h)|\(lights.key)|\(L.x),\(L.y),\(L.scale)"
+        if let c = litCache[L.id], c.key == key { return Tex(t: c.tex, w: t.w, h: t.h) }
+        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: t.t.width, height: t.t.height, mipmapped: false)
+        td.usage = [.renderTarget, .shaderRead]; td.storageMode = .private
+        guard let out = litCache[L.id]?.tex.width == t.t.width && litCache[L.id]?.tex.height == t.t.height ? litCache[L.id]!.tex : gpu.device.makeTexture(descriptor: td) else { return nil }
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = out
+        rp.colorAttachments[0].loadAction = .dontCare
+        rp.colorAttachments[0].storeAction = .store
+        guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return nil }
+        enc.setRenderPipelineState(pipe)
+        enc.setFragmentSamplerState(gpu.sampler, index: 0)
+        let ow = Float(out.width), oh = Float(out.height)
+        var v = QuadV(a: SIMD4(ow, oh, ow / 2, oh / 2), b: SIMD4(ow, oh, 0, 0))
+        let lw = Float(Double(t.w) * L.scale), lh = Float(Double(t.h) * L.scale)
+        var u = LitU(rect: SIMD4(Float(L.x * scene.width), Float((1 - L.y) * scene.height), lw, lh), mat: SIMD4(0.7, 0, 0, 0))
+        enc.setVertexBytes(&v, length: MemoryLayout<QuadV>.stride, index: 0)
+        enc.setFragmentBytes(&u, length: MemoryLayout<LitU>.stride, index: 0)
+        lights.buf.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 2) }
+        enc.setFragmentTexture(t.t, index: 0)
+        enc.setFragmentTexture(nt.t, index: 1)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+        enc.endEncoding()
+        litCache[L.id] = (key, out)
+        return Tex(t: out, w: t.w, h: t.h)
     }
 
     private func loadPuppet(_ id: String, _ file: String) {

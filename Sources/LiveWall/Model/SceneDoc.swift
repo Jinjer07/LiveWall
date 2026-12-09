@@ -9,6 +9,9 @@ struct SceneDoc: Codable, Equatable {
     var ambient: Bool? = nil          // адаптация к времени суток и погоде
     var ambientPrecip: Bool? = nil    // осадки по погоде
     var weConv: Int? = nil            // версия конвертера Wallpaper Engine, которой сделана сцена
+    var camera: SceneCamera? = nil      // камера WE (нужна 3D-моделям)
+    var lights: [SceneLight]? = nil     // источники света WE
+    var ambientColor: [Double]? = nil   // рассеянный свет сцены WE (0…1)
     var layers: [SceneLayer] = []
     var sounds: [SceneSound]? = nil   // музыка и звуки сцены Wallpaper Engine (играет Metal)
     var propDefaults: [String: PropertyValue]? = nil   // значения свойств обоев WE по умолчанию (для привязок)
@@ -87,6 +90,8 @@ struct SceneLayer: Codable, Identifiable, Equatable {
     var tint: String = "#ffffff"
     var feather: Double? = nil      // мягкость краёв 0…0.5
     var fx: [SceneFX]? = nil        // эффекты Wallpaper Engine с масками (рисует только Metal)
+    var model: SceneModel? = nil       // 3D-модель WE (слой kind = image без картинки)
+    var normalMap: String? = nil       // карта нормалей: слой освещается источниками света сцены
     var shaders: [SceneShader]? = nil  // эффекты авторов со своим шейдером — применяются до fx (только Metal)
     // Персонаж Wallpaper Engine с костями (puppet): сетка .mdl, атлас частей, анимация. Рисует только Metal,
     // в остальных местах показывается собранный первый кадр из file. Размер слоя — width × height.

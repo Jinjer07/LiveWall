@@ -2,6 +2,16 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
+## [1.13.0] — 2026-12-09
+
+### Added
+- **3D models from Wallpaper Engine.** Static `.mdl` meshes with textures per part, translucent parts and depth, placed by the scene's camera (orthographic or perspective). A model is drawn into its layer once and redrawn only when the screen size or lighting changes, so it costs nothing per frame.
+- **Light sources.** Point, spot and directional lights with colour, intensity, radius and falloff, plus the scene's ambient colour. Lighting is our own PBR implementation (GGX, Smith, Schlick) with WE's falloff. Lights shine on 3D models and on image layers that have a normal map and lighting enabled in their material.
+
+### Notes
+- Model animation, shadows, reflections and fog aren't carried over yet.
+- Imported Workshop scenes are rebuilt automatically on the next launch.
+
 ## [1.12.1] — 2026-12-09
 
 ### Fixed

@@ -369,7 +369,7 @@ enum WESceneConverter {
     }
 
     /// Версия конвертера. Сцены, сделанные старой версией, пересобираются из Мастерской (см. upgradeScenes).
-    static let version = 5
+    static let version = 6
 
     /// Источник файлов: scene.pkg или распакованная папка проекта.
     struct Source {
@@ -495,6 +495,9 @@ enum WESceneConverter {
         var texIndex = 0
         var particleTex: [String: (file: String?, builtin: String?, frames: [[Double]]?, ratio: Double)] = [:]
         var sounds: [SceneSound] = []
+        var lights: [SceneLight] = []
+        var modelCount = 0
+        var modelCache: [String: WEModel3DImport.Out] = [:]   // одна сетка на несколько объектов — один файл
         for obj in objects {
             // Видимость: «visible»: false — объект выключен; {"user": …} — зависит от свойства обоев
             let showIf = cond(obj["visible"])
@@ -540,6 +543,54 @@ enum WESceneConverter {
             let x = (origin.count > 0 ? origin[0] : W / 2) / W
             let y = 1 - (origin.count > 1 ? origin[1] : H / 2) / H
             var parallax = parallaxOn ? min(2, depth * parallaxAmount * 2) : 0
+
+            // Источник света: точка, конус или направленный; светит на 3D-модели и слои с картой нормалей
+            if kind == .light {
+                var li = SceneLight()
+                let t = (val(obj["light"]) as? String ?? "point").lowercased()
+                li.kind = t.contains("spot") ? "spot" : (t.contains("direction") ? "directional" : "point")
+                li.origin = [origin.count > 0 ? origin[0] : W / 2, origin.count > 1 ? origin[1] : H / 2, origin.count > 2 ? origin[2] : 0]
+                li.direction = WEModel3DImport.direction(angles)
+                let c = vec(obj["color"])
+                if c.count >= 3 { li.color = Array(c.prefix(3)) }
+                li.intensity = num(obj["intensity"]) ?? 1
+                li.radius = num(obj["radius"]) ?? 1000
+                // Углы конуса в WE — в градусах (половина раскрыва)
+                func cone(_ v: Double?) -> Double? { v.map { $0 > 1.6 ? $0 * .pi / 180 : $0 } }
+                li.inner = cone(num(obj["innercone"])) ?? li.inner
+                li.outer = max(li.inner + 0.01, cone(num(obj["outercone"])) ?? li.outer)
+                li.exponent = num(obj["exponent"]) ?? num(obj["attenuation"]) ?? 1
+                li.showIf = showIf
+                lights.append(li)
+                continue
+            }
+            // 3D-модель: сетка .mdl и текстуры её частей; рисуется в слой размером со сцену
+            if kind == .model, let mp = val(obj["model"]) as? String {
+                var imp = modelCache[mp]
+                if imp == nil {
+                    modelCount += 1
+                    imp = WEModel3DImport.convert(path: mp, src: src, index: modelCount, images: &images)
+                    if let imp { modelCache[mp] = imp }
+                }
+                guard let imp else { notes.append(tr("3D-модель «%@» не удалось прочитать", name)); continue }
+                var sm = imp.model
+                sm.origin = [origin.count > 0 ? origin[0] : W / 2, origin.count > 1 ? origin[1] : H / 2, origin.count > 2 ? origin[2] : 0]
+                sm.angles = angles.count >= 3 ? Array(angles.prefix(3)) : [0, 0, 0]
+                sm.scale = scale.count >= 3 ? Array(scale.prefix(3)) : [scale.first ?? 1, scale.first ?? 1, scale.first ?? 1]
+                let c = vec(obj["color"])
+                if c.count >= 3 { sm.color = Array(c.prefix(3)) }
+                extraFiles[sm.mdl] = imp.data
+                var l = SceneLayer(name: name, kind: .image)
+                l.model = sm
+                l.x = 0.5; l.y = 0.5; l.width = W; l.height = H
+                l.opacity = num(obj["alpha"]) ?? 1
+                l.parallax = parallax
+                bindings(&l)
+                if !(obj["effects"] as? [[String: Any]] ?? []).isEmpty { notes.append(tr("эффекты 3D-модели «%@» не переносятся", name)) }
+                notes += imp.notes
+                doc.layers.append(l)
+                continue
+            }
 
             // Частицы: система WE как есть (рисует Metal); пресет LiveWall — запасной вид для редактора и WebKit
             if let particlePath = obj["particle"] as? String {
@@ -754,6 +805,14 @@ enum WESceneConverter {
                 l.puppetAnim = pz.anim; l.puppetRate = pz.rate
                 l.width = Double(pz.w); l.height = Double(pz.h)
             }
+            // Освещение слоя: LIGHTING в материале и карта нормалей вторым слотом
+            if num((pass["combos"] as? [String: Any])?["LIGHTING"]) == 1,
+               let nn = (pass["textures"] as? [Any]).flatMap({ $0.count > 1 ? $0[1] as? String : nil }),
+               let nd = src.data("materials/\(nn).tex"), let nimg = try? WETexture.decode(nd, mask: true) {
+                let nf = file.replacingOccurrences(of: ".png", with: "-normal.png")
+                images[nf] = nimg
+                l.normalMap = nf
+            }
             bindings(&l)
             let effects = obj["effects"] as? [[String: Any]] ?? []
             let fx = WEEffects.convert(effects, layerFile: file, texAspect: Double(img.width) / Double(max(1, img.height)), load: loadTex)
@@ -767,6 +826,27 @@ enum WESceneConverter {
             doc.layers.append(l)
         }
         if !sounds.isEmpty { doc.sounds = sounds }
+        // Камера и свет нужны 3D-моделям и освещённым слоям
+        let needsLight = modelCount > 0 || doc.layers.contains { $0.normalMap != nil }
+        if !lights.isEmpty && needsLight { doc.lights = lights }
+        if !lights.isEmpty && !needsLight { notes.append(tr("источники света без 3D-моделей и карт нормалей ни на что не влияют")) }
+        if needsLight {
+            let amb = vec(general["ambientcolor"])
+            doc.ambientColor = amb.count >= 3 ? Array(amb.prefix(3)) : [0.2, 0.2, 0.2]
+        }
+        if modelCount > 0 {
+            var cam = SceneCamera()
+            let cj = scene["camera"] as? [String: Any] ?? [:]
+            if vec(cj["eye"]).count >= 3 { cam.eye = Array(vec(cj["eye"]).prefix(3)) }
+            if vec(cj["center"]).count >= 3 { cam.center = Array(vec(cj["center"]).prefix(3)) }
+            if vec(cj["up"]).count >= 3 { cam.up = Array(vec(cj["up"]).prefix(3)) }
+            cam.fov = num(general["fov"]) ?? 50
+            cam.near = num(general["nearz"]) ?? 0.01
+            cam.far = num(general["farz"]) ?? 10000
+            cam.ortho = general["orthogonalprojection"] is [String: Any]
+            doc.camera = cam
+            for i in doc.layers.indices where doc.layers[i].model != nil { doc.layers[i].width = doc.width; doc.layers[i].height = doc.height }
+        }
         if doc.layers.isEmpty && backgroundVideo == nil { throw LWError(tr("в сцене не нашлось слоёв, которые можно перенести")) }
         var seen = Set<String>()
         notes = notes.filter { seen.insert($0).inserted }

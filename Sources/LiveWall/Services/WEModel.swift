@@ -93,10 +93,10 @@ enum WEObjectKind: String {
 
     var support: WESupport {
         switch self {
-        case .image, .puppet, .solidLayer, .text, .sound: return .native
+        case .image, .puppet, .solidLayer, .text, .sound, .light, .model: return .native
         case .particles, .fullscreenLayer, .composeLayer, .video: return .approximate
         case .group: return .noop
-        case .light, .model, .unknown: return .unsupported
+        case .unknown: return .unsupported
         }
     }
 }
