@@ -116,11 +116,16 @@ if RENDER:
     open(os.path.join(WORK, 'render.log'), 'w').write(rlog)
     cur = None
     stats = {}
+    seen = set()
     for line in rlog.splitlines():
         m = re.search(r'LW render test start (.*) metal', line)
         if m: cur = m.group(1)
         m = re.search(r'LW render test error ([^:]*): (.*)', line)
         if m: fail(m.group(1), 'ошибка рендера: ' + m.group(2))
+        # Шейдер автора не собрался — эффект молча пропадает, это ошибка импорта
+        m = re.search(r'эффект автора (\S+) не собрался: ([^\n]*)', line)
+        if m and cur and (cur, m.group(1)) not in seen:
+            seen.add((cur, m.group(1))); fail(cur, 'шейдер %s не собрался: %s' % (m.group(1), m.group(2)[:120]))
         m = re.search(r'metal fps ([\d.]+), frame ([\d.]+) ms, gpu ([\d.]+) ms', line)
         if m and cur: stats[cur] = (float(m.group(1)), float(m.group(2)), float(m.group(3)))
     for c in [os.path.basename(t) for t in targets]:

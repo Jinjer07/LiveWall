@@ -439,7 +439,7 @@ inline float3 ApplyBlending(int m, float3 A, float3 B, float o) { return weBlend
     static func pipeline(_ p: Program, device: MTLDevice, format: MTLPixelFormat) throws -> MTLRenderPipelineState {
         var src = p.source
         var lastError: Error? = nil
-        for _ in 0..<8 {
+        for _ in 0..<24 {
             do {
                 let lib = try device.makeLibrary(source: src, options: nil)
                 let d = MTLRenderPipelineDescriptor()
@@ -462,10 +462,17 @@ inline float3 ApplyBlending(int m, float3 A, float3 B, float o) { return weBlend
         guard let head = try? NSRegularExpression(pattern: #"^(\w+):(\d+):\d+: error: (.*)$"#),
               let trx = try? NSRegularExpression(pattern: #"'(?:float|half|int)(\d?)'"#),
               let irx = try? NSRegularExpression(pattern: #"(?<![\w.])([A-Za-z_]\w*)(?![\w.(])"#) else { return nil }
-        for el in error.components(separatedBy: "\n") {
+        let errLines = error.components(separatedBy: "\n")
+        for (ei, el) in errLines.enumerated() {
             guard let m = head.firstMatch(in: el, range: NSRange(el.startIndex..., in: el)) else { continue }
             func g(_ i: Int) -> String { Range(m.range(at: i), in: el).map { String(el[$0]) } ?? "" }
             let msg = g(3)
+            // Аргумент функции длиннее параметра (vec4 в vec3): HLSL укорачивает молча, Metal — ошибка
+            // Одна правка аргумента за проход: после вставки колонки следующих ошибок сдвигаются
+            if !changed, let fix = fixArgument(lines: lines, file: g(1), line: Int(g(2)), column: col(el), msg: msg,
+                                     notes: Array(errLines[(ei + 1)...].prefix(while: { !$0.contains(": error: ") }))) {
+                return fix.joined(separator: "\n")
+            }
             let implicitVec = msg.hasPrefix("implicit conversions between vector types")
             guard implicitVec || msg.contains("from incompatible type") || msg.contains("with an expression of incompatible type"),
                   let ln = Int(g(2)) else { continue }
@@ -496,6 +503,91 @@ inline float3 ApplyBlending(int m, float3 A, float3 B, float o) { return weBlend
             if did { out += line[last...]; lines[idx] = out; changed = true }
         }
         return changed ? lines.joined(separator: "\n") : nil
+    }
+
+    /// Колонка из «file:line:col: error: …».
+    private static func col(_ el: String) -> Int? {
+        let p = el.components(separatedBy: ":")
+        return p.count > 3 ? Int(p[2]) : nil
+    }
+
+    /// Размерность векторного типа в кавычках: 'float3' / 'metal::float4' → 3 / 4, скаляр → 1.
+    private static func vecDims(_ s: String) -> [Int] {
+        guard let rx = try? NSRegularExpression(pattern: #"'(?:metal::)?(?:float|half)([234]?)'"#) else { return [] }
+        return rx.matches(in: s, range: NSRange(s.startIndex..., in: s)).compactMap { r in
+            Range(r.range(at: 1), in: s).map { s[$0].isEmpty ? 1 : Int(s[$0])! }
+        }
+    }
+
+    /// Правка вызова функции, у которого аргумент длиннее параметра:
+    /// «cannot initialize a parameter of type 'float3' … 'float4'» — аргумент в этой колонке;
+    /// «no matching function for call to 'dot'» — аргументы, о которых говорят пояснения компилятора.
+    static func fixArgument(lines: [String], file: String, line ln: Int?, column: Int?, msg: String, notes: [String]) -> [String]? {
+        guard let ln, let column, column >= 1 else { return nil }
+        let base = file == "program_source" ? -1 : (lines.firstIndex(of: "#line 1 \"\(file)\"") ?? -2)
+        guard base > -2, base + ln >= 0, base + ln < lines.count else { return nil }
+        let idx = base + ln
+        let chars = Array(lines[idx])
+        guard column - 1 < chars.count else { return nil }
+        // Конец выражения, начинающегося в pos: до запятой или закрывающей скобки на нулевой глубине
+        func exprEnd(_ pos: Int) -> Int {
+            var d = 0, i = pos
+            while i < chars.count {
+                let c = chars[i]
+                if c == "(" || c == "[" { d += 1 } else if c == ")" || c == "]" { if d == 0 { break }; d -= 1 } else if c == "," && d == 0 { break }
+                i += 1
+            }
+            return i
+        }
+        func wrap(_ ranges: [(Int, Int, Int)]) -> [String] {   // (начало, конец, размерность)
+            var out = chars
+            for (a, b, n) in ranges.sorted(by: { $0.0 > $1.0 }) {
+                let sw = [".x", ".xy", ".xyz"][n - 1]
+                out.insert(contentsOf: Array(")" + sw), at: b)
+                out.insert("(", at: a)
+            }
+            var l = lines; l[idx] = String(out); return l
+        }
+        if msg.hasPrefix("cannot initialize a parameter of type") {
+            // «(vector of 3 'float' values)» — пояснение, не тип: убираем скобки
+            let d = vecDims(msg.replacingOccurrences(of: #"\([^()]*\)"#, with: "", options: .regularExpression))
+            guard d.count >= 2, d[0] < d[1], d[0] <= 3 else { return nil }
+            let a = column - 1, b = exprEnd(a)
+            guard b > a else { return nil }
+            return wrap([(a, b, d[0])])
+        }
+        if msg.hasPrefix("no matching function for call to") {
+            // Пояснения: «no known conversion from 'float4' to 'float3' for 1st argument»
+            var fails: [(from: Int, to: Int, arg: Int)] = []
+            let rx = try? NSRegularExpression(pattern: #"no known conversion from (.*?) to (.*?) for (\d+)\w* argument"#)
+            for n in notes {
+                guard let m = rx?.firstMatch(in: n, range: NSRange(n.startIndex..., in: n)),
+                      let fr = Range(m.range(at: 1), in: n), let tr = Range(m.range(at: 2), in: n), let ar = Range(m.range(at: 3), in: n),
+                      let f = vecDims(String(n[fr])).first, let t = vecDims(String(n[tr])).first, let a = Int(n[ar]) else { continue }
+                fails.append((f, t, a))
+            }
+            // Целевая длина — самый короткий из переданных векторов; укорачиваются аргументы длиннее неё
+            guard let target = fails.map(\.from).filter({ $0 > 1 }).min(), target <= 3 else { return nil }
+            let args = Set(fails.filter { $0.to == target && $0.from > target }.map(\.arg))
+            guard !args.isEmpty else { return nil }
+            // Скобка вызова после имени функции в колонке
+            var i = column - 1
+            while i < chars.count, chars[i] != "(" { i += 1 }
+            guard i < chars.count else { return nil }
+            var ranges: [(Int, Int, Int)] = []
+            var a = i + 1, k = 1
+            while a <= chars.count {
+                let b = exprEnd(a)
+                if args.contains(k) {
+                    var s = a; while s < b, chars[s] == " " { s += 1 }
+                    if b > s { ranges.append((s, b, target)) }
+                }
+                if b >= chars.count || chars[b] == ")" { break }
+                a = b + 1; k += 1
+            }
+            return ranges.isEmpty ? nil : wrap(ranges)
+        }
+        return nil
     }
 
     private static func declaredDims(_ s: String) -> [String: Int] {

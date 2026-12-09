@@ -370,7 +370,7 @@ enum WESceneConverter {
     }
 
     /// Версия конвертера. Сцены, сделанные старой версией, пересобираются из Мастерской (см. upgradeScenes).
-    static let version = 8
+    static let version = 9
 
     /// Источник файлов: scene.pkg или распакованная папка проекта.
     struct Source {

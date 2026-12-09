@@ -19,6 +19,7 @@ enum WEModel3DImport {
         var notes: [String] = []
         var anyLit = false
         var tints: [[Double]] = []
+        var cull: [Bool] = []
         for (k, p) in parts.enumerated() {
             let mp = p.material.hasPrefix("materials/") ? p.material : "materials/" + p.material
             let mat = src.json(mp.hasSuffix(".json") ? mp : mp + ".json")
@@ -33,6 +34,7 @@ enum WEModel3DImport {
             }
             m.textures.append(file)
             let blend = (pass["blending"] as? String ?? "").lowercased()
+            cull.append((pass["cullmode"] as? String ?? "normal").lowercased() == "normal")
             m.translucent.append(blend == "translucent" || blend == "additive" || blend == "normal")
             let combos = pass["combos"] as? [String: Any] ?? [:]
             if ((combos["LIGHTING"] as? NSNumber)?.intValue ?? 1) != 0 { anyLit = true }
@@ -46,6 +48,7 @@ enum WEModel3DImport {
         }
         m.lit = anyLit
         if tints.contains(where: { $0 != [1, 1, 1] }) { m.tints = tints }
+        if cull.contains(true) { m.cull = cull }
         return Out(model: m, data: data, notes: notes)
     }
 

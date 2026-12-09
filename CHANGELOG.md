@@ -2,6 +2,21 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
+## [1.15.1] — 2026-12-09
+
+### Fixed
+- Author shaders that pass a longer vector into a shorter function parameter (`vec4` into `vec3`, `dot(vec4, vec3)`), which WE's compiler truncates silently, failed to compile on Metal, and the effect disappeared. The translator now truncates such arguments and retries.
+- 3D model parts with `cullmode: normal` drew their back faces too. Flat surfaces with a bottom face fought with it in the depth buffer and came out as a checkerboard.
+- A post-processing layer larger than the screen had garbage (a magenta line) in the margins beyond the frame edge. The margins are now filled with the frame's edge pixels.
+
+### Changed
+- A 3D model renders only into its on-screen bounding box, not into a full-screen texture. For skinned models the box follows the current bone matrices.
+- The import checker (`tools/wetest/check.py`) now reports author shaders that fail to compile.
+
+### Notes
+- Interactive Boat [ft. Sharks] now looks like its preview. It is still GPU-heavy (about 15 ms per frame) and runs at the 30 fps cap.
+- Imported Workshop scenes are rebuilt automatically on the next launch.
+
 ## [1.15.0] — 2026-12-09
 
 ### Added

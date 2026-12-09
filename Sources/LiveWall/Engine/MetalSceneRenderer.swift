@@ -762,13 +762,15 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     /// 3D-модель WE: части (буферы вершин и индексов, текстура), скелет с анимациями и готовая картинка слоя.
     /// Неподвижная модель рисуется заново, только когда меняется размер экрана, свет или тени.
     private final class Model3D {
-        struct Part { let verts: MTLBuffer; let index: MTLBuffer; let count: Int; let tex: String?; let translucent: Bool; var tint = SIMD3<Float>(1, 1, 1) }
+        struct Part { let verts: MTLBuffer; let index: MTLBuffer; let count: Int; let tex: String?; let translucent: Bool; var tint = SIMD3<Float>(1, 1, 1); var cull = false }
         let parts: [Part]
         let bones: [WEPuppet.Bone]
         let anims: [WEPuppet.Anim]
         let bmin: SIMD3<Float>, bmax: SIMD3<Float>      // рамка в позе покоя (координаты модели)
         var boneBufs: [MTLBuffer] = []                  // матрицы костей, по буферу на кадр в полёте
         var bonesNow: MTLBuffer?
+        var bonesCPU: [simd_float4x4] = []             // те же матрицы костей — для рамки модели на экране
+        var crop = SIMD4<Float>(-1, -1, 1, 1)           // какая часть экрана (NDC x0,y0,x1,y1) в текстуре слоя
         var target: MTLTexture?
         var depth: MTLTexture?
         var key = ""
@@ -1132,7 +1134,8 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
                     drawSprite(enc, L, Tex(t: so, w: so.width, h: so.height), w, h, Self.hex(L.tint), rays: layerRays[L.id])
                 } else if let pt = puppetTex[L.id] {
                     let tint = L.model != nil ? SIMD4<Float>(1, 1, 1, 1) : Self.hex(L.tint)   // цвет модели уже учтён при рисовании
-                    drawSprite(enc, L, Tex(t: pt, w: pt.width, h: pt.height), L.width, L.height, tint, rays: layerRays[L.id])
+                    let LS = L.model != nil ? modelSpriteLayer(L) : L
+                    drawSprite(enc, LS, Tex(t: pt, w: pt.width, h: pt.height), LS.width, LS.height, tint, rays: layerRays[L.id])
                 } else if let file = L.file, let t = texture(file) {
                     drawSprite(enc, L, litOut[L.id] ?? t, Double(t.w), Double(t.h), Self.hex(L.tint), rays: layerRays[L.id])
                 }
@@ -1425,10 +1428,36 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
             blit.copy(from: target, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: sx, y: sy, z: 0),
                       sourceSize: MTLSize(width: ex - sx, height: ey - sy, depth: 1),
                       to: t, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: sx - x0, y: sy - y0, z: 0))
+            // Рамка слоя шире кадра: поля за краем иначе остаются мусором — тянем крайние пиксели
+            Self.extendEdges(blit, t, x0: sx - x0, y0: sy - y0, x1: ex - x0, y1: ey - y0)
         }
         blit.generateMipmaps(for: t)
         blit.endEncoding()
         return t
+    }
+
+    /// Заполняет текстуру за пределами прямоугольника [x0,x1)×[y0,y1) копиями его крайних строк и столбцов.
+    /// Блоками удваивающегося размера — log₂(поля) копирований на сторону.
+    static func extendEdges(_ blit: MTLBlitCommandEncoder, _ t: MTLTexture, x0: Int, y0: Int, x1: Int, y1: Int) {
+        func copy(_ sx: Int, _ sy: Int, _ w: Int, _ h: Int, _ dx: Int, _ dy: Int) {
+            guard w > 0, h > 0 else { return }
+            blit.copy(from: t, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: sx, y: sy, z: 0),
+                      sourceSize: MTLSize(width: w, height: h, depth: 1),
+                      to: t, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: dx, y: dy, z: 0))
+        }
+        let W = x1 - x0, H = t.height
+        guard W > 0, y1 > y0 else { return }
+        // Вверх от строки y0
+        var done = 0, need = y0
+        while done < need { let n = max(1, min(done, need - done)); copy(x0, done == 0 ? y0 : y0 - done, W, n, x0, y0 - done - n); done += n }
+        // Вниз от строки y1−1
+        done = 0; need = t.height - y1
+        while done < need { let n = max(1, min(done, need - done)); copy(x0, done == 0 ? y1 - 1 : y1, W, n, x0, y1 + done); done += n }
+        // Влево и вправо — по всей высоте (углы берутся из уже заполненных строк)
+        done = 0; need = x0
+        while done < need { let n = max(1, min(done, need - done)); copy(done == 0 ? x0 : x0 - done, 0, n, H, x0 - done - n, 0); done += n }
+        done = 0; need = t.width - x1
+        while done < need { let n = max(1, min(done, need - done)); copy(done == 0 ? x1 - 1 : x1, 0, n, H, x1 + done, 0); done += n }
     }
 
     // MARK: Привязки и скрипты Wallpaper Engine
@@ -1791,6 +1820,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
                 let buf = mz.boneBufs[frameIndex % 3]
                 mats.withUnsafeBytes { buf.contents().copyMemory(from: $0.baseAddress!, byteCount: min($0.count, buf.length)) }
                 mz.bonesNow = buf
+                mz.bonesCPU = mats
                 if m.animate && mz.animated { moving = true }
             }
         }
@@ -1878,12 +1908,71 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         enc.setFragmentTexture(shadowKey.isEmpty ? gpu.noShadow : shadowTex, index: 4)
     }
 
+    /// Рамка модели на экране (NDC x0,y0,x1,y1) с небольшим запасом. Для модели с костями — объединение рамки
+    /// покоя, перенесённой каждой матрицей кости: вершина — смесь таких переносов, значит лежит внутри.
+    /// nil — точка за камерой или модель не загружена, рисуем весь экран.
+    private static func screenBox(_ mvp: simd_float4x4, _ mz: Model3D) -> SIMD4<Float>? {
+        guard mz.bmin.x <= mz.bmax.x else { return nil }
+        var corners: [SIMD4<Float>] = []
+        for i in 0..<8 {
+            corners.append(SIMD4(i & 1 == 0 ? mz.bmin.x : mz.bmax.x, i & 2 == 0 ? mz.bmin.y : mz.bmax.y, i & 4 == 0 ? mz.bmin.z : mz.bmax.z, 1))
+        }
+        var mats: [simd_float4x4] = [matrix_identity_float4x4]
+        if !mz.bones.isEmpty { mats += mz.bonesCPU }
+        var lo = SIMD2<Float>(repeating: .greatestFiniteMagnitude), hi = -lo
+        for b in mats {
+            let m = mvp * b
+            for c in corners {
+                let p = m * c
+                guard p.w > 1e-4 else { return nil }
+                let n = SIMD2(p.x, p.y) / p.w
+                lo = simd_min(lo, n); hi = simd_max(hi, n)
+            }
+        }
+        guard lo.x.isFinite, hi.x.isFinite, lo.y.isFinite, hi.y.isFinite else { return nil }
+        let pad = (hi - lo) * 0.03 + 0.01
+        lo = simd_max(lo - pad, SIMD2(-1, -1)); hi = simd_min(hi + pad, SIMD2(1, 1))
+        if hi.x <= lo.x || hi.y <= lo.y { return SIMD4(-0.05, -0.05, 0.05, 0.05) }   // вне экрана — крошечная текстура
+        return SIMD4(lo.x, lo.y, hi.x, hi.y)
+    }
+
+    /// Слой модели для вывода на экран: прямоугольник кадрированной текстуры в координатах сцены.
+    private func modelSpriteLayer(_ L: SceneLayer) -> SceneLayer {
+        guard let c = models[L.id]?.crop, c != SIMD4(-1, -1, 1, 1) else { return L }
+        var l = L
+        let fx0 = Double(c.x + 1) / 2, fx1 = Double(c.z + 1) / 2
+        let fyT = Double(1 - c.w) / 2, fyB = Double(1 - c.y) / 2           // доли от верхнего края
+        // Центр слоя модели — центр сцены (x = y = 0.5, масштаб 1); сдвигаем к центру рамки
+        l.x = L.x + ((fx0 + fx1) / 2 - 0.5) * L.scale
+        l.y = L.y + ((fyT + fyB) / 2 - 0.5) * L.scale
+        l.width = L.width * (fx1 - fx0); l.height = L.height * (fyB - fyT)
+        return l
+    }
+
     private func renderModel(_ L: SceneLayer, pose: String, cb: MTLCommandBuffer) -> MTLTexture? {
         guard let m = L.model, let pipe = gpu.model, let dOn = gpu.depthOn, let dRead = gpu.depthRead else { return nil }
         guard let mz = models[L.id] else { loadModel(L.id, m.mdl); return nil }
         let sw = scene.width, sh = scene.height
         let k = min(1, min(2560 / sw, Double(S * DPR)))
-        let tw = max(1, Int(sw * k)), th = max(1, Int(sh * k))
+        let fullW = max(1, Int(sw * k)), fullH = max(1, Int(sh * k))
+        let vp = sceneViewProj(), model = modelMatrix(m)
+        // Рисуем только ту часть экрана, где модель: акула в углу не тратит полноэкранную текстуру
+        var crop = SIMD4<Float>(-1, -1, 1, 1)
+        var tw = fullW, th = fullH
+        if L.fx == nil && L.shaders == nil, let box = Self.screenBox(vp * model, mz) {
+            let fw = Float(fullW), fh = Float(fullH)
+            // Размер — с шагом 64 точки, чтобы текстура не пересоздавалась от малейшего движения
+            let pw = min(fullW, (Int(((box.z - box.x) / 2 * fw).rounded(.up)) + 8 + 63) / 64 * 64)
+            let ph = min(fullH, (Int(((box.w - box.y) / 2 * fh).rounded(.up)) + 8 + 63) / 64 * 64)
+            if pw * ph < fullW * fullH * 6 / 10 {
+                let hw = Float(pw) / fw, hh = Float(ph) / fh         // половина размера в NDC
+                var cx = (box.x + box.z) / 2, cy = (box.y + box.w) / 2
+                cx = min(max(cx, -1 + hw), 1 - hw); cy = min(max(cy, -1 + hh), 1 - hh)
+                crop = SIMD4(cx - hw, cy - hh, cx + hw, cy + hh)
+                tw = pw; th = ph
+            }
+        }
+        mz.crop = crop
         let lights = lightBuffer()
         // Текстуры частей грузятся в фоне: пока какой-то нет, кадр не считается готовым
         var texReady = true
@@ -1892,7 +1981,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
             if let t = texture(f) { return t.t }
             texReady = false; return gpu.white
         }
-        let key = "\(tw)x\(th)|\(lights.key)|\(L.opacity)|\(L.tint)|\(pose)|\(shadowKey)"
+        let key = "\(tw)x\(th)|\(crop)|\(lights.key)|\(L.opacity)|\(L.tint)|\(pose)|\(shadowKey)"
         if mz.key == key, let t = mz.target { return t }
         if mz.target?.width != tw || mz.target?.height != th {
             let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: tw, height: th, mipmapped: false)
@@ -1904,7 +1993,10 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         }
         guard let target = mz.target, let depth = mz.depth else { return nil }
         let cam = scene.camera ?? SceneCamera()
-        let model = modelMatrix(m)
+        // Кадрирование: NDC рамки crop → весь кадр текстуры
+        let sx = 2 / (crop.z - crop.x), sy = 2 / (crop.w - crop.y)
+        let cropM = simd_float4x4(columns: (SIMD4(sx, 0, 0, 0), SIMD4(0, sy, 0, 0), SIMD4(0, 0, 1, 0),
+                                            SIMD4(-(crop.x + crop.z) / (crop.z - crop.x), -(crop.y + crop.w) / (crop.w - crop.y), 0, 1)))
         let tint = Self.v3(m.color, SIMD3(1, 1, 1)) * { let h = Self.hex(L.tint); return SIMD3(h.x, h.y, h.z) }()
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = target
@@ -1916,18 +2008,21 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return nil }
         enc.setRenderPipelineState(pipe)
         enc.setFragmentSamplerState(gpu.repeatSampler, index: 0)   // у моделей UV часто выходят за 0…1 — текстура повторяется
-        var u = MdlU(mvp: sceneViewProj() * model, model: model, eye: SIMD4(Self.v3(cam.eye, SIMD3(0, 0, 1)), 0), tint: SIMD4(tint, 1),
+        var u = MdlU(mvp: cropM * vp * model, model: model, eye: SIMD4(Self.v3(cam.eye, SIMD3(0, 0, 1)), 0), tint: SIMD4(tint, 1),
                      mat: SIMD4(Float(m.roughness), Float(m.metallic), m.lit ? 1 : 0, bindBones(enc, mz)))
         enc.setVertexBytes(&u, length: MemoryLayout<MdlU>.stride, index: 1)
         enc.setFragmentBytes(&u, length: MemoryLayout<MdlU>.stride, index: 1)
         lights.buf.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 2) }
         bindShadows(enc)
+        // Лицевые грани — против часовой стрелки (как в OpenGL); зеркальная модель (масштаб < 0) меняет обход
+        enc.setFrontFacing(simd_determinant(model) < 0 ? .clockwise : .counterClockwise)
         // Сначала непрозрачные части с записью глубины, потом полупрозрачные поверх
         for pass in [false, true] {
             enc.setDepthStencilState(pass ? dRead : dOn)
             for (i, p) in mz.parts.enumerated() where p.translucent == pass {
                 enc.setVertexBuffer(p.verts, offset: 0, index: 0)
                 enc.setFragmentTexture(texs[i], index: 0)
+                enc.setCullMode(p.cull ? .back : .none)
                 var pu = u; pu.tint = SIMD4(tint * p.tint, 1)
                 enc.setFragmentBytes(&pu, length: MemoryLayout<MdlU>.stride, index: 1)
                 enc.drawIndexedPrimitives(type: .triangle, indexCount: p.count, indexType: .uint32, indexBuffer: p.index, indexBufferOffset: 0)
@@ -1962,6 +2057,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
                 let tex = i < m.textures.count ? m.textures[i] : m.textures.last ?? nil
                 var part = Model3D.Part(verts: vb, index: ib, count: p.idx.count, tex: tex, translucent: i < m.translucent.count && m.translucent[i])
                 if let t = m.tints, i < t.count, t[i].count >= 3 { part.tint = SIMD3(Float(t[i][0]), Float(t[i][1]), Float(t[i][2])) }
+                if let c = m.cull, i < c.count { part.cull = c[i] }
                 parts.append(part)
             }
             let bones = mdl?.bones ?? [], anims = mdl?.anims ?? []
