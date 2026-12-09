@@ -448,11 +448,21 @@ inline float3 ApplyBlending(int m, float3 A, float3 B, float o) { return weBlend
                 return try device.makeRenderPipelineState(descriptor: d)
             } catch {
                 lastError = error
-                guard let fixed = fixTruncation(src, error: (error as NSError).localizedDescription) else { break }
-                src = fixed
+                if let fixed = fixTruncation(src, error: (error as NSError).localizedDescription) { src = fixed; continue }
+                // «#define mask 1.0;» — точка с запятой в макросе-значении ломает выражения; WE такое прощает
+                if let fixed = stripDefineSemicolons(src) { src = fixed; continue }
+                break
             }
         }
         throw lastError ?? NSError(domain: "WEShader", code: 1)
+    }
+
+    /// Убирает «;» в конце простых макросов-значений (#define NAME выражение;). nil — таких нет.
+    static func stripDefineSemicolons(_ src: String) -> String? {
+        guard let rx = try? NSRegularExpression(pattern: #"(?m)^([ \t]*#define[ \t]+\w+[ \t]+[^;\n(]*[^;\s])[ \t]*;[ \t]*$"#) else { return nil }
+        let r = NSRange(src.startIndex..., in: src)
+        guard rx.firstMatch(in: src, range: r) != nil else { return nil }
+        return rx.stringByReplacingMatches(in: src, range: r, withTemplate: "$1")
     }
 
     static func fixTruncation(_ src: String, error: String) -> String? {

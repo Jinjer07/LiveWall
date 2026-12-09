@@ -2,6 +2,14 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
+## [1.15.2] — 2026-12-09
+
+### Fixed
+- Author shaders with a stray semicolon in a value macro (`#define mask 1.0;`) failed to compile on Metal, so the effect (e.g. a CRT screen) disappeared. On a compile failure the translator now drops such semicolons and retries.
+
+### Notes
+- Checked 1.15.1 on five 3D Workshop wallpapers (city, angel statue, tank, concert stage, Three-Body problem): back-face culling and cropped model textures render all models correctly. The wallpapers were downloaded only for the check and deleted afterwards.
+
 ## [1.15.1] — 2026-12-09
 
 ### Fixed
