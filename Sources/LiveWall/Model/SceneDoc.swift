@@ -101,7 +101,7 @@ struct SceneLayer: Codable, Identifiable, Equatable {
     var scripts: [SceneScriptSrc]? = nil
     var post: Bool? = nil
     var weBlend: Int? = nil         // режим смешивания слоя WE (0…32), если его нет среди обычных
-    var weParticle: String? = nil   // система частиц WE (JSON, см. WEParticles)
+    var weParticle: WEPSpec? = nil  // система частиц WE как есть (рисует Metal, см. WEParticles)
 
     // Цветокоррекция
     var hue: Double = 0

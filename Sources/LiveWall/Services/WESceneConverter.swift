@@ -369,7 +369,7 @@ enum WESceneConverter {
     }
 
     /// Версия конвертера. Сцены, сделанные старой версией, пересобираются из Мастерской (см. upgradeScenes).
-    static let version = 3
+    static let version = 4
 
     /// Источник файлов: scene.pkg или распакованная папка проекта.
     struct Source {
@@ -493,7 +493,7 @@ enum WESceneConverter {
 
         let objects = scene["objects"] as? [[String: Any]] ?? []
         var texIndex = 0
-        var particleIndex: [ParticlePreset: Int] = [:]   // один слой на вид частиц
+        var particleTex: [String: (file: String?, builtin: String?, frames: [[Double]]?, ratio: Double)] = [:]
         var sounds: [SceneSound] = []
         for obj in objects {
             // Видимость: «visible»: false — объект выключен; {"user": …} — зависит от свойства обоев
@@ -541,18 +541,26 @@ enum WESceneConverter {
             let y = 1 - (origin.count > 1 ? origin[1] : H / 2) / H
             var parallax = parallaxOn ? min(2, depth * parallaxAmount * 2) : 0
 
-            // Частицы
+            // Частицы: система WE как есть (рисует Metal); пресет LiveWall — запасной вид для редактора и WebKit
             if let particlePath = obj["particle"] as? String {
-                var (l, preset) = particleLayer(name: name, path: particlePath, json: src.json(particlePath))
-                if let i = particleIndex[preset], showIf == nil, doc.layers[i].showIf == nil {
-                    doc.layers[i].pCount = min(preset == .rain ? 700 : 400, doc.layers[i].pCount + l.pCount / 3)
-                    continue
+                var (l, _) = particleLayer(name: name, path: particlePath, json: src.json(particlePath))
+                l.pCount = min(l.pCount, 120)
+                if var sp = WEParticleImport.spec(path: particlePath, src: src, images: &images, texCache: &particleTex) {
+                    sp.origin = [origin.count > 0 ? origin[0] : W / 2, origin.count > 1 ? origin[1] : H / 2]
+                    sp.scale = [scale.count > 0 ? scale[0] : 1, scale.count > 1 ? scale[1] : (scale.first ?? 1)]
+                    sp.angle = angles.count > 2 ? angles[2] : 0
+                    if let o = obj["instanceoverride"] as? [String: Any] {
+                        for k in ["rate", "count", "size", "speed", "lifetime", "alpha"] {
+                            if let v = WEParticleImport.num(o[k]) { sp.ovr[k] = v }
+                        }
+                        if (o["colorn"] != nil), WEParticleImport.vec(o["colorn"]).count >= 3 { sp.ovrColor = WEParticleImport.vec(o["colorn"]) }
+                        else if WEParticleImport.vec(o["color"]).count >= 3 { sp.ovrColor = WEParticleImport.vec(o["color"]).map { $0 / 255 } }
+                    }
+                    l.weParticle = sp
                 }
-                if particleIndex.count >= 3 { continue }
                 l.x = x; l.y = y
                 l.parallax = parallax
                 bindings(&l)
-                particleIndex[preset] = doc.layers.count
                 doc.layers.append(l)
                 continue
             }

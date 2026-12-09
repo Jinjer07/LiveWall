@@ -220,8 +220,37 @@ float caustic(float2 p, float t) {
     return pow(abs(c), 8.0);
 }
 
+// Лучи shine (тип 20) / godrays (21) для эффекта e в точке p: rgb — цвет лучей, a — их непрозрачность
+float4 rayAcc(FXE e, texture2d<float> tex, texture2d<float> mk, sampler sm, float2 p, float t, bool hm) {
+    float4 acc = float4(0.0);
+    float nT = t * e.d.y;
+    int ty = int(e.m.x + 0.5);
+    if (ty == 20) {
+        int edges = clamp(int(e.c.x + 0.5), 2, 5);
+        float2 base = rot2(float2(0.0, 0.5), t * e.b.w);
+        for (int k = 0; k < 5; k++) {
+            if (k >= edges) break;
+            float2 d = rot2(base, e.b.z + TAU * float(k) / float(edges));
+            d.y *= e.c.y;
+            acc += gatherRays(tex, mk, sm, p, d, e.a.y, e.a.x, 8, hm, e.c.w, e.d.x, nT, 0.0);
+        }
+        acc *= 0.375;
+    } else {
+        float2 d = e.c.x > 0.5 ? rot2(float2(0.0, -0.5), e.d.z - PI) : (e.b.zw - p);
+        acc = gatherRays(tex, mk, sm, p, d, e.a.y, e.a.x, 16, hm, e.c.w, e.d.x, nT, e.d.w) * 0.1875;
+    }
+    return float4(e.a.z * acc.rgb * float3(e.a.w, e.b.x, e.b.y), saturate(e.a.z * acc.a));
+}
+
+fragment float4 rayF(QOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler sm [[sampler(0)]],
+                     constant FXU& fx [[buffer(1)]], array<texture2d<float>, 12> masks [[texture(1)]],
+                     constant int4& which [[buffer(2)]]) {
+    FXE e = fx.e[which.x];
+    return rayAcc(e, tex, masks[which.x], sm, in.uv, fx.info.y, e.m.y > 0.5);
+}
+
 float4 fxBody(QOut in, texture2d<float> tex, sampler sm, constant QuadF& u, constant FXU& fx,
-             array<texture2d<float>, 12> masks) {
+             array<texture2d<float>, 12> masks, array<texture2d<float>, 8> rays) {
     float t = fx.info.y, alphaMul = 1.0;
     int n = int(fx.info.x + 0.5);
     float2 uv = in.uv, uvk[12];
@@ -418,27 +447,12 @@ float4 fxBody(QOut in, texture2d<float> tex, sampler sm, constant QuadF& u, cons
             float3 nz = pow(saturate(n1 * n2), float3(e.a.y));
             rgb = weBlend(int(e.b.x + 0.5), rgb, nz, e.a.x * mk.r);
         } else if (ty == 20 || ty == 21) {   // shine / godrays
-            float4 acc = float4(0.0);
-            float nT = t * e.d.y;
-            if (ty == 20) {
-                int edges = clamp(int(e.c.x + 0.5), 2, 5);
-                float2 base = rot2(float2(0.0, 0.5), t * e.b.w);
-                for (int k = 0; k < 5; k++) {
-                    if (k >= edges) break;
-                    float2 d = rot2(base, e.b.z + TAU * float(k) / float(edges));
-                    d.y *= e.c.y;
-                    acc += gatherRays(tex, masks[i], sm, p, d, e.a.y, e.a.x, 8, hm, e.c.w, e.d.x, nT, 0.0);
-                }
-                acc *= 0.375;
-            } else {
-                float2 d = e.c.x > 0.5 ? rot2(float2(0.0, -0.5), e.d.z - PI) : (e.b.zw - p);
-                acc = gatherRays(tex, masks[i], sm, p, d, e.a.y, e.a.x, 16, hm, e.c.w, e.d.x, nT, e.d.w) * 0.1875;
-            }
-            float3 rays = e.a.z * acc.rgb * float3(e.a.w, e.b.x, e.b.y);
-            float ra = saturate(e.a.z * acc.a);
+            // Лучи посчитаны заранее в низком разрешении (rayF) — здесь только чтение
+            float4 r = e.m.z > 0.5 ? rays[int(e.m.z - 0.5)].sample(sm, p) : rayAcc(e, tex, masks[i], sm, p, t, hm);
+            float3 rayc = r.rgb; float ra = r.a;
             int bm = int(e.c.z + 0.5);
-            if (bm == 0) { rgb = rays; a = ra; }
-            else { rgb = weBlend(bm, a > 0.001 ? rgb : float3(0.0), rays, ra); a = saturate(a + ra); }
+            if (bm == 0) { rgb = rayc; a = ra; }
+            else { rgb = weBlend(bm, a > 0.001 ? rgb : float3(0.0), rayc, ra); a = saturate(a + ra); }
         } else if (ty == 22) {    // размытие
             float4 b;
             if (e.a.z > 0.5) {
@@ -570,7 +584,7 @@ fragment float4 quadF(QOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
                       constant QuadF& u [[buffer(0)]]) { return quadBody(in, tex, sm, u); }
 fragment float4 fxF(QOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler sm [[sampler(0)]],
                     constant QuadF& u [[buffer(0)]], constant FXU& fx [[buffer(1)]],
-                    array<texture2d<float>, 12> masks [[texture(1)]]) { return fxBody(in, tex, sm, u, fx, masks); }
+                    array<texture2d<float>, 12> masks [[texture(1)]], array<texture2d<float>, 8> rays [[texture(13)]]) { return fxBody(in, tex, sm, u, fx, masks, rays); }
 float4 weMix(float4 s, float4 d, int m) {
     if (s.a < 1e-4) return d;
     float3 B = saturate(s.rgb / s.a);
@@ -583,8 +597,25 @@ fragment float4 quadFB(QOut in [[stage_in]], texture2d<float> tex [[texture(0)]]
 }
 fragment float4 fxFB(QOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler sm [[sampler(0)]],
                      constant QuadF& u [[buffer(0)]], constant FXU& fx [[buffer(1)]],
-                     array<texture2d<float>, 12> masks [[texture(1)]], constant int4& bm [[buffer(2)]], float4 dst [[color(0)]]) {
-    return weMix(fxBody(in, tex, sm, u, fx, masks), dst, bm.x);
+                     array<texture2d<float>, 12> masks [[texture(1)]], array<texture2d<float>, 8> rays [[texture(13)]],
+                     constant int4& bm [[buffer(2)]], float4 dst [[color(0)]]) {
+    return weMix(fxBody(in, tex, sm, u, fx, masks, rays), dst, bm.x);
+}
+
+// Частицы Wallpaper Engine: по 4 float4 на частицу — центр и размер, поворот, цвет (премультиплицированный), кадр
+struct WPI { float4 a; float4 b; float4 c; float4 d; };
+struct WPOut { float4 pos [[position]]; float2 uv; float4 col; };
+vertex WPOut wpV(uint vid [[vertex_id]], uint iid [[instance_id]], const device WPI* P [[buffer(0)]],
+                 constant float4& res [[buffer(1)]]) {
+    WPI q = P[iid];
+    float2 c = corners[vid];
+    float2 o = c * q.a.zw;
+    o = float2(o.x * q.b.x - o.y * q.b.y, o.x * q.b.y + o.y * q.b.x);
+    float2 n = (q.a.xy + o) / res.xy * 2.0 - 1.0;
+    WPOut r; r.pos = float4(n.x, -n.y, 0, 1); r.uv = q.d.xy + (c + 0.5) * q.d.zw; r.col = q.c; return r;
+}
+fragment float4 wpF(WPOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler sm [[sampler(0)]]) {
+    return tex.sample(sm, in.uv) * in.col;
 }
 """
 
@@ -607,6 +638,9 @@ private final class MetalShared {
     private(set) var mesh: MTLRenderPipelineState? = nil
     private(set) var quadFB: MTLRenderPipelineState? = nil
     private(set) var fxFB: MTLRenderPipelineState? = nil
+    private(set) var rayPipe: MTLRenderPipelineState? = nil
+    private(set) var wpNormal: MTLRenderPipelineState? = nil
+    private(set) var wpAdd: MTLRenderPipelineState? = nil
 
     private init?() {
         guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { return nil }
@@ -619,8 +653,14 @@ private final class MetalShared {
                 fxq[mode] = try Self.pipeline(d, lib, "quadV", "fxF", mode)
             }
             mesh = try Self.pipeline(d, lib, "meshV", "meshF", "normal")
+            wpNormal = try Self.pipeline(d, lib, "wpV", "wpF", "normal")
+            wpAdd = try Self.pipeline(d, lib, "wpV", "wpF", "add")
             quadFB = try Self.pipeline(d, lib, "quadV", "quadFB", "replace")
             fxFB = try Self.pipeline(d, lib, "quadV", "fxFB", "replace")
+            let rd = MTLRenderPipelineDescriptor()
+            rd.vertexFunction = lib.makeFunction(name: "quadV"); rd.fragmentFunction = lib.makeFunction(name: "rayF")
+            rd.colorAttachments[0].pixelFormat = .rgba16Float
+            rayPipe = try d.makeRenderPipelineState(descriptor: rd)
         } catch {
             NSLog("LiveWall: Metal shaders failed: %@", error.localizedDescription)
             return nil
@@ -872,8 +912,31 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     }
 
     private var currentFPS: Int {
-        if CACurrentMediaTime() < boostUntil { return max(fps, 30) }
-        return smartIdle > 0 ? min(fps, smartIdle) : fps
+        var f = CACurrentMediaTime() < boostUntil ? max(fps, 30) : (smartIdle > 0 ? min(fps, smartIdle) : fps)
+        if let cap = gpuCap { f = min(f, cap) }
+        return f
+    }
+
+    // Ограничитель нагрузки: тяжёлая для видеокарты сцена (больше ~9 мс GPU на кадр) идёт с 30 кадрами,
+    // очень тяжёлая (больше ~20 мс) — с 20. Когда нагрузка падает, частота возвращается.
+    private var gpuAvg: Double = 0
+    private var gpuCap: Int? = nil
+    private var gpuCheck: CFTimeInterval = 0
+
+    private func noteGPU(_ g: Double) {
+        guard g > 0, g < 1 else { return }
+        if Self.debug { gpuTime += g }
+        gpuAvg = gpuAvg == 0 ? g : gpuAvg + (g - gpuAvg) * 0.05
+        let now = CACurrentMediaTime()
+        guard now - gpuCheck > 2 else { return }
+        gpuCheck = now
+        let ms = gpuAvg * 1000
+        let cap: Int?
+        if ms > 20 { cap = 20 } else if ms > 9 { cap = 30 } else if ms < 6 { cap = nil } else { cap = gpuCap }
+        if cap != gpuCap {
+            gpuCap = cap
+            if Self.debug { NSLog("LW metal gpu %.1f ms → fps cap %@ (%@)", ms, cap.map { String($0) } ?? "none", item.title) }
+        }
     }
 
     private func scheduleNext(immediate: Bool = false) {
@@ -891,6 +954,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     }
 
     private var tickStart: CFTimeInterval = 0
+    private var gpuTime: Double = 0
 
     private func tick() {
         timer = nil
@@ -905,8 +969,8 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         if Self.debug {
             fpsCount += 1; drawTime += CACurrentMediaTime() - now
             if now - fpsSince >= 5 {
-                NSLog("LW metal fps %.1f, frame %.2f ms, skipped %d (%@)", Double(fpsCount) / (now - fpsSince), drawTime / Double(fpsCount) * 1000, skipped, item.title)
-                fpsCount = 0; fpsSince = now; drawTime = 0; skipped = 0
+                NSLog("LW metal fps %.1f, frame %.2f ms, gpu %.2f ms, skipped %d, %dx%d (%@)", Double(fpsCount) / (now - fpsSince), drawTime / Double(fpsCount) * 1000, gpuTime / Double(fpsCount) * 1000, skipped, Int(host.metalLayer.drawableSize.width), Int(host.metalLayer.drawableSize.height), item.title)
+                fpsCount = 0; fpsSince = now; drawTime = 0; skipped = 0; gpuTime = 0
             }
         }
         scheduleNext()
@@ -953,6 +1017,11 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         encode(into: drawable.texture, cb: cb, dt: dt)
         cb.present(drawable)
         let sem = inFlight
+        // Время GPU на кадр — для ограничителя нагрузки (и для замеров в отладке)
+        cb.addCompletedHandler { [weak self] c in
+            let g = c.gpuEndTime - c.gpuStartTime
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.noteGPU(g) } }
+        }
         cb.addCompletedHandler { _ in sem.signal() }
         cb.commit()
         frameIndex &+= 1
@@ -978,8 +1047,21 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     private func encode(into target: MTLTexture, cb: MTLCommandBuffer, dt: Double) {
         updateLayout()
         var puppetTex: [String: MTLTexture] = [:]
-        for L in scene.layers where L.visible && L.kind == .image && L.puppet != nil {
+        for L0 in scene.layers where L0.kind == .image && L0.puppet != nil {
+            guard let L = effective(L0) else { continue }      // скрытого персонажа не рисуем
             if let t = renderPuppet(L, cb: cb) { puppetTex[L.id] = t }
+        }
+        // Лучи слоёв — заранее, в своих маленьких проходах
+        let pxk = Float(target.width) / Float(max(1, W))
+        var layerRays: [String: Rays] = [:]
+        for L0 in scene.layers where L0.kind == .image && L0.post != true && L0.fx != nil {
+            guard let L = effective(L0) else { continue }
+            let t: Tex?
+            if let pt = puppetTex[L.id] { t = Tex(t: pt, w: pt.width, h: pt.height) }
+            else { t = L.file.flatMap { texture($0) } }
+            guard let t else { continue }
+            let X = xform(L, L.puppet != nil ? L.width : Double(t.w), L.puppet != nil ? L.height : Double(t.h))
+            if let r = renderRays(L, t, X, pixelScale: pxk, cb: cb) { layerRays[L.id] = r }
         }
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = target
@@ -998,25 +1080,26 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
                     enc.endEncoding()
                     let X = xform(L, L.width, L.height)
                     let pt = postTexture(L, from: target, X: X, cb: cb)
+                    let prays = pt.flatMap { renderRays(L, Tex(t: $0, w: $0.width, h: $0.height), X, pixelScale: pxk, cb: cb) }
                     rp.colorAttachments[0].loadAction = .load
                     guard let e2 = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
                     enc = e2
                     enc.setFragmentSamplerState(gpu.sampler, index: 0)
                     if let pt {
                         quad(enc, Tex(t: pt, w: pt.width, h: pt.height), X, blend: "normal", tint: SIMD4(1, 1, 1, 1),
-                             opacity: Float(L.opacity), hsb: SIMD3(0, 1, 1), wave: .zero, blur: 0, feather: 0, fx: L.fx)
+                             opacity: Float(L.opacity), hsb: SIMD3(0, 1, 1), wave: .zero, blur: 0, feather: 0, fx: L.fx, rays: prays)
                     }
                 } else if let pt = puppetTex[L.id] {
-                    drawSprite(enc, L, Tex(t: pt, w: pt.width, h: pt.height), L.width, L.height, Self.hex(L.tint))
+                    drawSprite(enc, L, Tex(t: pt, w: pt.width, h: pt.height), L.width, L.height, Self.hex(L.tint), rays: layerRays[L.id])
                 } else if let file = L.file, let t = texture(file) {
-                    drawSprite(enc, L, t, Double(t.w), Double(t.h), Self.hex(L.tint))
+                    drawSprite(enc, L, t, Double(t.w), Double(t.h), Self.hex(L.tint), rays: layerRays[L.id])
                 }
             case .color:
                 drawSprite(enc, L, nil, L.width, L.height, Self.hex(L.tint))
             case .text:
                 if let te = textTexture(L) { drawSprite(enc, L, te.tex, Double(te.w), Double(te.h), Self.hex(L.textColor)) }
             case .particles:
-                drawParticles(enc, L, dt: dt)
+                if let sp = L.weParticle { drawWEParticles(enc, L, sp, dt: dt) } else { drawParticles(enc, L, dt: dt) }
             }
         }
         if scene.ambient == true { drawAmbient(enc, dt: dt) }
@@ -1060,8 +1143,12 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     }
 
     /// Слой с учётом свойств обоев и скриптов; nil — сейчас не виден.
+    /// Отладка: LW_HIDE_LAYERS=Fog,Smoke — скрыть слои, в имени которых есть эти слова (для замеров и поиска ошибок).
+    private static let hideLayers: [String] = (ProcessInfo.processInfo.environment["LW_HIDE_LAYERS"] ?? "").split(separator: ",").map(String.init)
+
     private func effective(_ L: SceneLayer) -> SceneLayer? {
         guard L.visible else { return nil }
+        if !Self.hideLayers.isEmpty, Self.hideLayers.contains(where: { L.name.contains($0) }) { return nil }
         if let c = L.showIf, !condOK(c) { return nil }
         let d = dyn[L.id]
         if L.alphaProp == nil && L.colorProp == nil && d == nil { return L }
@@ -1166,30 +1253,14 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
 
     private func quad(_ enc: MTLRenderCommandEncoder, _ t: Tex?, _ X: Xf, blend: String, tint: SIMD4<Float>,
                       opacity: Float, hsb: SIMD3<Float>, wave: SIMD4<Float>, blur: Float, feather: Float,
-                      fx: [SceneFX]? = nil, weBlend: Int? = nil) {
+                      fx: [SceneFX]? = nil, weBlend: Int? = nil, rays: Rays? = nil) {
         var fxBuf: [SIMD4<Float>] = []
         var fxMasks: [MTLTexture] = []
-        if let fx, !fx.isEmpty, t != nil {
-            fxBuf = [SIMD4<Float>](repeating: .zero, count: 2 + 12 * 5)
-            var k = 0
-            for e in fx where k < 12 {
-                var mask: MTLTexture? = nil
-                if let m = e.mask {
-                    guard let mt = texture(m) else { continue }       // маска ещё грузится — без этого эффекта
-                    mask = mt.t
-                }
-                // Последнее число — тип эффекта; параметров 16 (у сцен версии 2 — 12)
-                guard let type = e.p.last else { continue }
-                let p = Array(e.p.dropLast()) + [Double](repeating: 0, count: max(0, 16 - (e.p.count - 1)))
-                let o = 2 + k * 5
-                for r in 0..<4 { fxBuf[o + r] = SIMD4(Float(p[r * 4]), Float(p[r * 4 + 1]), Float(p[r * 4 + 2]), Float(p[r * 4 + 3])) }
-                fxBuf[o + 4] = SIMD4(Float(type), mask != nil ? 1 : 0, 0, 0)
-                fxMasks.append(mask ?? gpu.white)
-                k += 1
+        if let fx, !fx.isEmpty, t != nil, let pk = fxPack(fx) {
+            fxBuf = pk.buf; fxMasks = pk.masks
+            if let rays {
+                for (slot, k) in rays.index.enumerated() { fxBuf[2 + k * 5 + 4].z = Float(slot + 1) }
             }
-            fxBuf[0] = SIMD4(Float(k), Float(time), 0, 0)
-            fxBuf[1] = SIMD4(Float(smoothMouse.x), Float(smoothMouse.y), Float(au.level * 4), 0)
-            if k == 0 { fxBuf = [] }
         }
         if let m = weBlend, let pq = gpu.quadFB, let pf = gpu.fxFB {
             enc.setRenderPipelineState(fxBuf.isEmpty ? pq : pf)
@@ -1201,6 +1272,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         if !fxBuf.isEmpty {
             fxBuf.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1) }
             for i in 0..<12 { enc.setFragmentTexture(i < fxMasks.count ? fxMasks[i] : gpu.white, index: 1 + i) }
+            for i in 0..<8 { enc.setFragmentTexture(rays.flatMap { i < $0.tex.count ? $0.tex[i] : nil } ?? gpu.white, index: 13 + i) }
         }
         var v = QuadV(a: SIMD4(Float(W), Float(H), X.cx, X.cy), b: SIMD4(X.sw, X.sh, X.rot, 0))
         var f = QuadF(tint: tint, wave: wave, hsbo: SIMD4(hsb.x, hsb.y, hsb.z, opacity),
@@ -1212,13 +1284,89 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
     }
 
-    private func drawSprite(_ enc: MTLRenderCommandEncoder, _ L: SceneLayer, _ t: Tex?, _ w: Double, _ h: Double, _ tint: SIMD4<Float>) {
+    /// Параметры эффектов слоя для шейдера: 2 строки заголовка и по 5 строк на эффект; маски по порядку.
+    /// Эффект, маска которого ещё грузится, пропускается.
+    private func fxPack(_ fx: [SceneFX]) -> (buf: [SIMD4<Float>], masks: [MTLTexture], types: [Int])? {
+        var buf = [SIMD4<Float>](repeating: .zero, count: 2 + 12 * 5)
+        var masks: [MTLTexture] = [], types: [Int] = []
+        var k = 0
+        for e in fx where k < 12 {
+            var mask: MTLTexture? = nil
+            if let m = e.mask {
+                guard let mt = texture(m) else { continue }
+                mask = mt.t
+            }
+            // Последнее число — тип эффекта; параметров 16 (у сцен версии 2 — 12)
+            guard let type = e.p.last else { continue }
+            if Self.fxSkip.contains(Int(type)) { continue }
+            let o = 2 + k * 5
+            for i in 0..<16 {
+                let v: Float = i < e.p.count - 1 ? Float(e.p[i]) : 0
+                buf[o + i / 4][i % 4] = v
+            }
+            buf[o + 4] = SIMD4(Float(type), mask != nil ? 1 : 0, 0, 0)
+            masks.append(mask ?? gpu.white)
+            types.append(Int(type))
+            k += 1
+        }
+        guard k > 0 else { return nil }
+        buf[0] = SIMD4(Float(k), Float(time), 0, 0)
+        buf[1] = SIMD4(Float(smoothMouse.x), Float(smoothMouse.y), Float(au.level * 4), 0)
+        return (buf, masks, types)
+    }
+
+    /// Лучи (shine, godrays) слоя, посчитанные в низком разрешении: index — номера эффектов в упаковке fxPack.
+    struct Rays { var index: [Int]; var tex: [MTLTexture] }
+    /// Отладка: LW_FX_SKIP=20,21 — не рисовать эффекты этих типов (для замеров).
+    static let fxSkip: Set<Int> = Set((ProcessInfo.processInfo.environment["LW_FX_SKIP"] ?? "").split(separator: ",").compactMap { Int($0) })
+    private var rayTargets: [String: [MTLTexture]] = [:]
+
+    /// Лучи размыты по природе, поэтому их считаем в текстуре в 4 раза меньше слоя на экране (1/16 пикселей)
+    /// и в основном шейдере только читаем. Так «блики» и «лучи» дешевле в десятки раз.
+    private func renderRays(_ L: SceneLayer, _ t: Tex, _ X: Xf, pixelScale k: Float, cb: MTLCommandBuffer) -> Rays? {
+        guard let fx = L.fx, fx.contains(where: { let ty = Int($0.p.last ?? 0); return ty == 20 || ty == 21 }),
+              let pipe = gpu.rayPipe, let pk = fxPack(fx) else { return nil }
+        let idx = Array(pk.types.enumerated().filter { $0.element == 20 || $0.element == 21 }.map(\.offset).prefix(8))
+        guard !idx.isEmpty else { return nil }
+        let tw = max(16, min(640, Int(abs(X.sw) * k / 4))), th = max(16, min(640, Int(abs(X.sh) * k / 4)))
+        var targets = rayTargets[L.id] ?? []
+        if targets.count != idx.count || targets.first.map({ abs($0.width - tw) > tw / 8 || abs($0.height - th) > th / 8 }) == true {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: tw, height: th, mipmapped: false)
+            td.usage = [.renderTarget, .shaderRead]; td.storageMode = .private
+            targets = idx.compactMap { _ in gpu.device.makeTexture(descriptor: td) }
+            rayTargets[L.id] = targets
+        }
+        guard targets.count == idx.count else { return nil }
+        for (slot, k) in idx.enumerated() {
+            let target = targets[slot]
+            let rp = MTLRenderPassDescriptor()
+            rp.colorAttachments[0].texture = target
+            rp.colorAttachments[0].loadAction = .dontCare
+            rp.colorAttachments[0].storeAction = .store
+            guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return nil }
+            enc.setRenderPipelineState(pipe)
+            enc.setFragmentSamplerState(gpu.sampler, index: 0)
+            let w = Float(target.width), h = Float(target.height)
+            var v = QuadV(a: SIMD4(w, h, w / 2, h / 2), b: SIMD4(w, h, 0, 0))
+            enc.setVertexBytes(&v, length: MemoryLayout<QuadV>.stride, index: 0)
+            pk.buf.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1) }
+            var which = SIMD4<Int32>(Int32(k), 0, 0, 0)
+            enc.setFragmentBytes(&which, length: 16, index: 2)
+            enc.setFragmentTexture(t.t, index: 0)
+            for i in 0..<12 { enc.setFragmentTexture(i < pk.masks.count ? pk.masks[i] : gpu.white, index: 1 + i) }
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+            enc.endEncoding()
+        }
+        return Rays(index: idx, tex: targets)
+    }
+
+    private func drawSprite(_ enc: MTLRenderCommandEncoder, _ L: SceneLayer, _ t: Tex?, _ w: Double, _ h: Double, _ tint: SIMD4<Float>, rays: Rays? = nil) {
         let X = xform(L, w, h)
         let hsb = SIMD3(Float(L.hue / 360), Float(L.saturation), Float(L.brightness))
         let wave: SIMD4<Float> = L.waveEnabled ? SIMD4(Float(L.waveAmplitude), Float(L.waveFrequency), Float(L.waveSpeed), L.waveVertical ? 1 : 0) : .zero
         let feather = Float(L.feather ?? 0)
         quad(enc, t, X, blend: L.blend, tint: tint, opacity: Float(L.opacity), hsb: hsb, wave: wave, blur: 0, feather: feather,
-             fx: L.kind == .image ? L.fx : nil, weBlend: L.weBlend)
+             fx: L.kind == .image ? L.fx : nil, weBlend: L.weBlend, rays: rays)
         if L.glowEnabled {
             let gi = L.glowIntensity * (1 + (L.audioPulse > 0 ? band(L.audioBand) * 2 : 0))
             let G = Xf(cx: X.cx, cy: X.cy, sw: X.sw * 1.03, sh: X.sh * 1.03, rot: X.rot)
@@ -1312,6 +1460,234 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
             if pre { p.x += p.vx * p.age; p.y += p.vy * p.age }
         default: p.x = rnd(0, sw); p.y = rnd(0, sh)
         }
+    }
+
+    // MARK: Частицы Wallpaper Engine
+
+    private var weSystems: [String: WEParticleSystem] = [:]
+
+    private func drawWEParticles(_ enc: MTLRenderCommandEncoder, _ L: SceneLayer, _ sp: WEPSpec, dt: Double) {
+        let sys: WEParticleSystem
+        if let s = weSystems[L.id] { sys = s } else {
+            sys = WEParticleSystem(spec: sp, seed: UInt64(abs(L.id.hashValue)) | 1)
+            sys.prewarm()
+            weSystems[L.id] = sys
+        }
+        // Курсор → локальные координаты системы (пиксели WE, y вверх)
+        let ang = Float(sp.angle), sc = SIMD2(Float(sp.scale.first ?? 1), Float(sp.scale.count > 1 ? sp.scale[1] : (sp.scale.first ?? 1)))
+        let org = SIMD2(Float(sp.origin.first ?? 0), Float(sp.origin.count > 1 ? sp.origin[1] : 0))
+        let mx = (Double(smoothMouse.x) * Double(W) - Double(OX)) / Double(S)
+        let my = scene.height - (Double(smoothMouse.y) * Double(H) - Double(OY)) / Double(S)
+        let rel = SIMD2(Float(mx), Float(my)) - org
+        let ca = cos(-ang), sa = sin(-ang)
+        let ml = SIMD2(rel.x * ca - rel.y * sa, rel.x * sa + rel.y * ca) / sc
+        sys.mouseLocal = SIMD3(ml.x, ml.y, 0)
+        sys.audio = Float(au.level)
+        if dt > 0 { sys.step(dt: min(0.1, dt)) }
+        // Локальные → экран
+        let par = L.parallax * propParallax
+        let dx = Float(-(Double(smoothMouse.x) - 0.5) * par * 80 * Double(S)), dy = Float(-(Double(smoothMouse.y) - 0.5) * par * 80 * Double(S))
+        let k = Float(S), c = cos(ang), s = sin(ang)
+        let base = SIMD2(Float(OX) + org.x * k + dx, Float(OY) + Float(scene.height) * k - org.y * k + dy)
+        let xf = WPXf(base: base, k: k, cs: SIMD2(c, s), sc: sc, alpha: Float(L.opacity))
+        drawSystem(enc, sys, xf)
+    }
+
+    private struct WPXf { var base: SIMD2<Float>; var k: Float; var cs: SIMD2<Float>; var sc: SIMD2<Float>; var alpha: Float }
+
+    private func drawSystem(_ enc: MTLRenderCommandEncoder, _ sys: WEParticleSystem, _ xf: WPXf) {
+        let sp = sys.spec
+        let n = min(sys.ps.count, sys.maxN)
+        if n > 0, !sp.refract, sp.builtin != "none",
+           let tex = sp.texture.flatMap({ texture($0) }) ?? sp.builtin.map({ builtinTexture($0) }),
+           let pipe = sp.additive ? gpu.wpAdd : gpu.wpNormal {
+            if sys.buffers.count != 3 {
+                sys.buffers = (0..<3).compactMap { _ in gpu.device.makeBuffer(length: sys.maxN * 64, options: .storageModeShared) }
+            }
+            if let buf = sys.buffers[frameIndex % 3] as? MTLBuffer {
+                let out = buf.contents().bindMemory(to: SIMD4<Float>.self, capacity: n * 4)
+                let ratio = Float(sp.ratio), ob = Float(sp.overbright)
+                let trail = sp.renderer.name != "sprite"
+                let tl = Float(sp.renderer.n("length", sp.renderer.name == "sprite" ? 0 : 0.05))
+                let tmax = Float(sp.renderer.n("maxlength", 10)), tmin = Float(sp.renderer.n("minlength", 0))
+                let frames = sp.frames
+                let szk = xf.k * (xf.sc.x + xf.sc.y) * 0.5
+                var m = 0
+                for q in sys.ps.prefix(n) {
+                    let a = q.a * xf.alpha
+                    if a <= 0.003 { continue }
+                    let lx = q.p.x * xf.sc.x, ly = q.p.y * xf.sc.y
+                    let wx = lx * xf.cs.x - ly * xf.cs.y, wy = lx * xf.cs.y + ly * xf.cs.x
+                    let pos = SIMD2(xf.base.x + wx * xf.k, xf.base.y - wy * xf.k)
+                    let size = q.size * szk
+                    var w = size, h = size * ratio, rot = -(q.rot.z) - atan2(xf.cs.y, xf.cs.x)
+                    if trail {
+                        let vx = q.v.x * xf.cs.x - q.v.y * xf.cs.y, vy = -(q.v.x * xf.cs.y + q.v.y * xf.cs.x)
+                        let sp2 = (vx * vx + vy * vy).squareRoot()
+                        h = size * ratio * max(tmin, min(sp2 * tl, tmax))
+                        if h < 0.5 { continue }
+                        rot = atan2(vy, vx) + .pi / 2
+                        w = size
+                    }
+                    if w < 0.2 { continue }
+                    var uv = SIMD4<Float>(0, 0, 1, 1)
+                    if let fr = frames, !fr.isEmpty {
+                        let f = fr[min(fr.count - 1, sys.frameIndex(q))]
+                        uv = SIMD4(Float(f[0]), Float(f[1]), Float(f[2]), Float(f[3]))
+                    }
+                    let col = q.c * ob * a
+                    let o = m * 4
+                    out[o] = SIMD4(pos.x, pos.y, w, h)
+                    out[o + 1] = SIMD4(cos(rot), sin(rot), 0, 0)
+                    out[o + 2] = SIMD4(col.x, col.y, col.z, a)
+                    out[o + 3] = uv
+                    m += 1
+                }
+                if m > 0 {
+                    enc.setRenderPipelineState(pipe)
+                    enc.setVertexBuffer(buf, offset: 0, index: 0)
+                    var res = SIMD4<Float>(Float(W), Float(H), 0, 0)
+                    enc.setVertexBytes(&res, length: 16, index: 1)
+                    enc.setFragmentTexture(tex.t, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: m)
+                }
+            }
+        }
+        for ch in sys.children {
+            var x2 = xf
+            if ch.info.type == "static" || ch.info.type.isEmpty {
+                // Смещение дочерней системы уже учтено при рождении её частиц
+            }
+            x2.alpha = xf.alpha
+            drawSystem(enc, ch.sys, x2)
+        }
+    }
+
+    /// Встроенные текстуры WE (particle/halo, drop, smoke…) в пакетах обоев не лежат и в LiveWall не входят —
+    /// рисуем похожие процедурно: белые, с прозрачностью, 128×128.
+    private func builtinTexture(_ kind: String) -> Tex {
+        let key = "builtin:" + kind
+        if let t = textures[key] { return t }
+        let t = Self.makeBuiltin(kind, device: gpu.device, queue: gpu.queue) ?? Tex(t: gpu.white, w: 1, h: 1)
+        textures[key] = t
+        return t
+    }
+
+    nonisolated private static func makeBuiltin(_ kind: String, device: MTLDevice, queue: MTLCommandQueue) -> Tex? {
+        let N = 128
+        var a = [Float](repeating: 0, count: N * N)
+        func set(_ f: (Float, Float) -> Float) {
+            for y in 0..<N { for x in 0..<N {
+                let u = (Float(x) + 0.5) / Float(N) * 2 - 1, v = (Float(y) + 0.5) / Float(N) * 2 - 1
+                a[y * N + x] = max(0, min(1, f(u, v)))
+            } }
+        }
+        func ss(_ e0: Float, _ e1: Float, _ x: Float) -> Float { let t = max(0, min(1, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t) }
+        switch kind {
+        case "square": set { _, _ in 1 }
+        case "drop": set { u, v in let e: Float = u * u / 0.0025 + v * v / 0.4; return exp(-e) }
+        case "rain":
+            // Пелена дождя: тонкие штрихи разной длины, почти прозрачные
+            set { u, v in
+                var acc: Float = 0
+                for i in 0..<14 {
+                    let fi = Float(i)
+                    let x0: Float = sin(fi * 12.9898) * 0.9
+                    let y0: Float = sin(fi * 78.233) * 0.5
+                    let len: Float = 0.25 + 0.2 * (0.5 + 0.5 * sin(fi * 3.7))
+                    let dx: Float = (u - x0) / 0.008
+                    let dy: Float = max(0, abs(v - y0) - len) / 0.05
+                    acc += exp(-dx * dx - dy * dy) * (0.18 + 0.17 * (0.5 + 0.5 * sin(fi * 5.1)))
+                }
+                return acc
+            }
+        case "shafts":
+            // Световые столбы: веер тонких лучей сверху вниз, мягко гаснущих
+            set { u, v in
+                var acc: Float = 0
+                let t: Float = (v + 1) / 2          // 0 — верх, 1 — низ
+                for i in 0..<7 {
+                    let fi = Float(i)
+                    let x: Float = -0.7 + fi * 0.23 + 0.05 * sin(fi * 4.1)
+                    let w: Float = 0.03 + 0.05 * (0.5 + 0.5 * sin(fi * 2.3))
+                    let d: Float = (u - x * (0.3 + 0.7 * t)) / w
+                    acc += exp(-d * d) * (0.25 + 0.2 * (0.5 + 0.5 * sin(fi * 1.7)))
+                }
+                let fade: Float = ss(0, 0.25, t) * (1 - ss(0.6, 1, t))
+                return acc * fade
+            }
+        case "smoke":
+            set { u, v in
+                let r = (u * u + v * v).squareRoot()
+                let n = WEParticleSystem.noise(SIMD3(u * 3, v * 3, 0.5)) * 0.6 + WEParticleSystem.noise(SIMD3(u * 7, v * 7, 3.1)) * 0.4
+                return (1 - ss(0.2, 1, r)) * (0.45 + 0.55 * n)
+            }
+        case "debris":
+            set { u, v in
+                let ang = atan2(v, u), r = (u * u + v * v).squareRoot()
+                let edge = 0.55 + 0.25 * sin(ang * 3 + 1) + 0.1 * sin(ang * 7)
+                return 1 - ss(edge - 0.06, edge, r)
+            }
+        case "leaf":
+            set { u, v in
+                let w = 0.42 * (1 - v * v)      // лист: сужается к концам
+                let body = 1 - ss(w - 0.05, w, abs(u + 0.08 * v * v))
+                let rib = 1 - 0.35 * (1 - ss(0, 0.03, abs(u)))
+                return body * rib * (v > 0.98 ? 0 : 1)
+            }
+        case "petal":
+            set { u, v in
+                let r = (u * u / 0.35 + (v + 0.1) * (v + 0.1) / 0.75).squareRoot()
+                let notch = v < -0.7 ? ss(0.0, 0.15, abs(u)) : 1
+                return (1 - ss(0.85, 1, r)) * notch * (0.75 + 0.25 * (1 - r))
+            }
+        case "bubble":
+            // Пузырь/боке: мягкий диск с чуть более яркой кромкой
+            set { u, v in
+                let r: Float = (u * u + v * v).squareRoot()
+                let dr: Float = (r - 0.82) / 0.1
+                let rim: Float = exp(-dr * dr) * 0.35
+                let fill: Float = 0.22 * (1 - ss(0.75, 0.95, r))
+                return (rim + fill) * (1 - ss(0.9, 1, r))
+            }
+        case "star":
+            set { u, v in
+                let r2: Float = u * u + v * v
+                let c1: Float = exp(-abs(u) * 18) * exp(-abs(v) * 1.8)
+                let c2: Float = exp(-abs(v) * 18) * exp(-abs(u) * 1.8)
+                return c1 + c2 + exp(-r2 / 0.03)
+            }
+        case "flame":
+            set { u, v in
+                let w: Float = 0.5 * (1 - (v + 1) / 2) + 0.05
+                let g: Float = exp(-u * u / (w * w * 0.5))
+                return g * ss(-1, -0.3, -v) * ss(-1, -0.6, v)
+            }
+        case "beam": set { u, v in exp(-u * u / 0.08) * (1 - ss(0.4, 1, abs(v))) }
+        case "lightning":
+            set { u, v in
+                var x: Float = 0
+                var k: Float = 1
+                for i in 1...4 { x += sin(v * Float(i) * 7.3 + Float(i)) * 0.25 * k; k *= 0.55 }
+                let d: Float = u - x * 0.6
+                let core: Float = exp(-(d / 0.035) * (d / 0.035))
+                let glow: Float = exp(-(d / 0.15) * (d / 0.15))
+                return core + 0.3 * glow
+            }
+        default:   // halo
+            set { u, v in let r2: Float = u * u + v * v; let g: Float = exp(-r2 * 4.5); return g * (1 - ss(0.85, 1, r2.squareRoot())) }
+        }
+        // BGRA premultiplied: белый × прозрачность
+        var px = [UInt8](repeating: 0, count: N * N * 4)
+        for i in 0..<(N * N) { let b = UInt8(a[i] * 255); px[i * 4] = b; px[i * 4 + 1] = b; px[i * 4 + 2] = b; px[i * 4 + 3] = b }
+        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: N, height: N, mipmapped: true)
+        td.usage = .shaderRead
+        guard let t = device.makeTexture(descriptor: td) else { return nil }
+        px.withUnsafeBytes { t.replace(region: MTLRegionMake2D(0, 0, N, N), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: N * 4) }
+        if let cb = queue.makeCommandBuffer(), let blit = cb.makeBlitCommandEncoder() {
+            blit.generateMipmaps(for: t); blit.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+        }
+        return Tex(t: t, w: N, h: N)
     }
 
     private func drawParticles(_ enc: MTLRenderCommandEncoder, _ L: SceneLayer, dt: Double) {
@@ -1418,7 +1794,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         let url = base.appendingPathComponent(file)
         let device = gpu.device, queue = gpu.queue
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let tex = url.pathExtension == "fxm" ? Self.loadMask(url, device: device) : Self.loadTexture(url, device: device, queue: queue)
+            let tex = url.pathExtension == "fxm" ? Self.loadMask(url, device: device, queue: queue) : Self.loadTexture(url, device: device, queue: queue)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
@@ -1438,12 +1814,16 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     }
 
     /// Маска эффекта (.fxm) → RGBA-текстура как есть, без цветовых преобразований.
-    nonisolated private static func loadMask(_ url: URL, device: MTLDevice) -> Tex? {
+    /// С mip-уровнями: большие маски на маленьком экране и в проходе лучей читаются без лишней нагрузки.
+    nonisolated private static func loadMask(_ url: URL, device: MTLDevice, queue: MTLCommandQueue) -> Tex? {
         guard let d = try? Data(contentsOf: url), let (w, h, px) = WEEffects.readMask(d) else { return nil }
-        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
+        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: true)
         td.usage = .shaderRead
         guard let t = device.makeTexture(descriptor: td) else { return nil }
         px.withUnsafeBytes { t.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w * 4) }
+        if t.mipmapLevelCount > 1, let cb = queue.makeCommandBuffer(), let blit = cb.makeBlitCommandEncoder() {
+            blit.generateMipmaps(for: t); blit.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+        }
         return Tex(t: t, w: w, h: h)
     }
 

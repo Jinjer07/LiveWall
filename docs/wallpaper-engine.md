@@ -20,7 +20,7 @@
 
 ## 2. Версии
 
-- Версия конвертера — `WESceneConverter.version` (сейчас 3). Сцены, сделанные старой версией,
+- Версия конвертера — `WESceneConverter.version` (сейчас 4). Сцены, сделанные старой версией,
   пересобираются при запуске (`SteamService.upgradeConvertedScenes`), настройки пользователя сохраняются.
 - Текстуры `.tex`: блоки TEXB0001…0004 (RGBA8888, DXT1/3/5, R8, RG88, сжатые LZ4, вложенные PNG/JPEG/MP4),
   анимированные (TEXS) — в GIF.
@@ -37,7 +37,7 @@
 | fullscreenlayer | `models/util/fullscreenlayer.json` | native: эффекты ко всему кадру под слоем (слой постобработки) |
 | composelayer | `models/util/composelayer.json` | native: эффекты к области под слоем |
 | text | `text` | native, в т. ч. часы через SceneScript |
-| particles | `particle` | approximate: подбирается похожий пресет LiveWall |
+| particles | `particle` | native: система частиц WE (см. раздел 5) |
 | sound | `sound` | native: loop / random / single, громкость и привязка к свойству |
 | light, model (3D), group | — | unsupported / noop |
 
@@ -78,8 +78,32 @@ python3 tools/we_catalog.py <путь к assets>   # пишет Sources/LiveWall
 Все режимы смешивания эффектов 0…32 (`common_blending.h`) реализованы в `weBlend` шейдера.
 До 12 эффектов на слой, по 16 параметров; маски — файлы `.fxm` рядом со сценой.
 
-## 5. Что пока не переносится
+## 5. Частицы
+
+Система частиц WE переносится как есть (`WEPSpec`, `Engine/WEParticles.swift`) и рисуется на Metal одним вызовом на систему.
+
+| Часть | Поддержано |
+|---|---|
+| Эмиттеры | sphererandom, boxrandom: rate, instantaneous, duration, origin, directions, distancemin/max, speedmin/max, реакция на звук |
+| Инициализаторы | lifetimerandom, sizerandom, alpharandom, colorrandom, velocityrandom, rotationrandom, angularvelocityrandom, turbulentvelocityrandom (с exponent) |
+| Операторы | movement, angularmovement, alphafade, sizechange, alphachange, colorchange, oscillatealpha, oscillatesize, oscillateposition, turbulence, controlpointattract (точка, привязанная к курсору), vortex |
+| Рендереры | sprite; spritetrail, rope, ropetrail — как вытянутые по скорости спрайты |
+| Материал | additive / translucent, overbright, спрайт-листы (sequence, randomframe, once, sequencemultiplier) |
+| Дочерние системы | static, eventfollow, eventspawn, eventdeath (probability, maxcount) |
+| Экземпляр | origin, scale, angles, instanceoverride: rate, count, size, speed, lifetime, alpha, colorn |
+
+Текстуры из пакета обоев переносятся как есть (одноканальные R8 — как белый с прозрачностью, как в WE).
+Встроенные текстуры WE (`particle/halo`, `particle/nature/rain1`, `particle/fog/fog1`…) в пакетах не лежат и в
+LiveWall не входят — их заменяют процедурные похожие: halo, drop, rain, smoke, debris, leaf, petal, bubble, star,
+flame, beam, shafts, lightning (`WEParticleImport.builtinKind`). Частицы-преломление не рисуются.
+
+## 6. Нагрузка
+
+- Лучи (shine, godrays) считаются в отдельном проходе в 4 раза меньшего разрешения и только читаются основным шейдером.
+- Ограничитель: если кадр сцены занимает у видеокарты больше ~9 мс, частота снижается до 30 кадров, больше ~20 мс — до 20.
+
+## 7. Что пока не переносится
 
 Шейдеры авторов (`effects/workshop/…`), 3D-модели и источники света, эффекты из таблицы выше со статусом
-unsupported, точная система частиц WE (сейчас — похожий пресет), эффекты, читающие другой слой.
+unsupported, частицы-преломление (REFRACT), эффекты, читающие другой слой.
 Заметки импорта показывают, что именно пропущено в конкретных обоях.

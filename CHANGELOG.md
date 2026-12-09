@@ -2,6 +2,20 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
+## [1.11.0] — 2026-12-09
+
+### Added
+- **Real Wallpaper Engine particle systems.** Particles are no longer replaced by a similar LiveWall preset: emitters, initializers, operators (movement, fading, size and color changes, oscillation, turbulence, attraction to the cursor, vortex), trails, sprite sheets and child systems (fireworks bursting on death, trails following particles) are carried over and simulated as in WE. Particle textures from the wallpaper package are used as they are. WE's own built-in textures aren't in the packages and don't ship with LiveWall, so they're replaced by similar procedural ones (glow, drop, rain, smoke, debris, leaf, petal, bubble, star, flame, light shafts, lightning).
+
+### Changed
+- **Much lower GPU load on heavy scenes.** Shine and god-ray effects are computed at a quarter of the resolution in a separate pass (they're blurry by nature) instead of up to 200 texture reads per screen pixel: GPU time per frame went from 48 to 14 ms on “Good Times – Gojo, Geto, Shoko”, from 38 to 13 ms on “Walk in the rain” and from 9.4 to 3.4 ms on “t r u s t”.
+- **Load limiter.** A scene that takes the GPU more than about 9 ms per frame runs at 30 FPS, above about 20 ms at 20 FPS; the frame rate comes back when the load drops.
+- Effect masks have mip levels, and hidden puppet characters are no longer drawn.
+
+### Notes
+- Imported Workshop scenes are rebuilt automatically on the next launch.
+- Not carried over yet: refraction particles, author shader effects, 3D models and lights.
+
 ## [1.10.0] — 2026-12-09
 
 ### Added
