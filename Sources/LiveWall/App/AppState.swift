@@ -113,6 +113,7 @@ final class AppState: ObservableObject {
         }
         startPlaylistOnLaunch()
         if CommandLine.arguments.contains("--import-workshop") { steam.importAllAsPlaylist() }
+        steam.upgradeConvertedScenes()
     }
 
     /// Включить обои после безопасного запуска (кнопка в окне или выбор обоев).

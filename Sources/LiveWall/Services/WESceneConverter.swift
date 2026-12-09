@@ -105,8 +105,10 @@ enum WETexture {
     }
 
     /// Декодирует .tex в CGImage (первый кадр, старший mip-уровень).
-    static func decode(_ data: Data) throws -> CGImage {
-        let info = try parse(data)
+    /// mask: каналы как есть (RG88 → r, g), для масок и карт направлений эффектов.
+    /// Без этого второй канал карты попадал в прозрачность, и «покой» (0.5) превращался в сдвиг.
+    static func decode(_ data: Data, mask: Bool = false) throws -> CGImage {
+        let info = try parse(data, mask: mask)
         guard !info.images.isEmpty else { throw LWError(tr("это видеотекстура, а не картинка")) }
         if info.isAnimated, let f = info.frames.first, f.image < info.images.count {
             return info.images[f.image].cropping(to: f.rect) ?? info.images[f.image]
@@ -114,7 +116,7 @@ enum WETexture {
         return info.images[0]
     }
 
-    static func parse(_ data: Data) throws -> Info {
+    static func parse(_ data: Data, mask: Bool = false) throws -> Info {
         var r = BinReader(data)
         let m1 = try r.cString(), m2 = try r.cString()
         guard m1.hasPrefix("TEXV"), m2.hasPrefix("TEXI") else { throw LWError(tr("не TEX (%@)", m1)) }
@@ -155,7 +157,7 @@ enum WETexture {
                     if video == nil { video = payload }
                     continue
                 }
-                images.append(try image(payload, format: format, freeImageFormat: freeImageFormat, w: w, h: h, cropW: w, cropH: h))
+                images.append(try image(payload, format: format, freeImageFormat: freeImageFormat, w: w, h: h, cropW: w, cropH: h, mask: mask))
             }
         }
 
@@ -193,7 +195,7 @@ enum WETexture {
                     frames: frames.map { (image: $0.0, delay: $0.1, rect: $0.2) }, video: video)
     }
 
-    private static func image(_ payload: Data, format: Int32, freeImageFormat: Int32, w: Int, h: Int, cropW: Int, cropH: Int) throws -> CGImage {
+    private static func image(_ payload: Data, format: Int32, freeImageFormat: Int32, w: Int, h: Int, cropW: Int, cropH: Int, mask: Bool = false) throws -> CGImage {
         // Вложенный файл изображения (JPG/PNG/…)
         if freeImageFormat != -1, let src = CGImageSourceCreateWithData(payload as CFData, nil),
            let img = CGImageSourceCreateImageAtIndex(src, 0, nil) {
@@ -210,7 +212,8 @@ enum WETexture {
             payload.withUnsafeBytes { p in
                 for i in 0..<min(w * h, p.count / 2) {
                     let g = p[i * 2], a = p[i * 2 + 1]
-                    rgba[i * 4] = g; rgba[i * 4 + 1] = g; rgba[i * 4 + 2] = g; rgba[i * 4 + 3] = a
+                    if mask { rgba[i * 4] = g; rgba[i * 4 + 1] = a; rgba[i * 4 + 2] = 0; rgba[i * 4 + 3] = 255 }
+                    else { rgba[i * 4] = g; rgba[i * 4 + 1] = g; rgba[i * 4 + 2] = g; rgba[i * 4 + 3] = a }
                 }
             }
         case 9:
@@ -222,6 +225,7 @@ enum WETexture {
             throw LWError(tr("неизвестный формат текстуры %@", format))
         }
         guard rgba.count >= w * h * 4 else { throw LWError(tr("мало данных текстуры")) }
+        if mask { for i in 0..<(w * h) { rgba[i * 4 + 3] = 255 } }   // маске прозрачность не нужна — только каналы
         let cw = max(1, min(cropW > 0 ? cropW : w, w)), ch = max(1, min(cropH > 0 ? cropH : h, h))
         return try makeImage(rgba, w: w, h: h, cropW: cw, cropH: ch)
     }
@@ -361,7 +365,11 @@ enum WESceneConverter {
         var animated: [String: WETexture.Info] // GIF-слои
         var backgroundVideo: (file: String, data: Data)? = nil  // фон сцены — видео
         var notes: [String]                    // что не удалось перенести
+        var files: [String: Data] = [:]        // маски эффектов (.fxm)
     }
+
+    /// Версия конвертера. Сцены, сделанные старой версией, пересобираются из Мастерской (см. upgradeScenes).
+    static let version = 2
 
     /// Источник файлов: scene.pkg или распакованная папка проекта.
     struct Source {
@@ -431,6 +439,9 @@ enum WESceneConverter {
             if let w = num(ortho["width"]), let h = num(ortho["height"]), w > 0, h > 0 { W = w; H = h }
         }
         var doc = SceneDoc()
+        doc.weConv = version
+        var extraFiles: [String: Data] = [:]
+        let loadTex: WEEffects.TexLoader = { name in src.data("materials/\(name).tex").flatMap { try? WETexture.decode($0, mask: true) } }
         doc.width = W; doc.height = H
         doc.background = hex(vec(general["clearcolor"]).isEmpty ? [0, 0, 0] : vec(general["clearcolor"]))
         var autoSize = (general["orthogonalprojection"] as? [String: Any])?["auto"] as? Bool ?? false
@@ -519,7 +530,7 @@ enum WESceneConverter {
                 continue
             }
             guard let model = src.json(modelPath) else { notes.append(tr("нет модели %@", modelPath)); continue }
-            if model["puppet"] != nil { notes.append(tr("анимация персонажа в «%@» не переносится", name)) }
+            let puppetPath = model["puppet"] as? String
             guard let matPath = model["material"] as? String, let mat = src.json(matPath),
                   let pass = (mat["passes"] as? [[String: Any]])?.first,
                   let texName = (pass["textures"] as? [Any])?.first as? String else {
@@ -545,6 +556,7 @@ enum WESceneConverter {
                 continue
             }
             let img: CGImage
+            var puppet: (mdl: Data, atlas: CGImage, anim: Int?, rate: Double, w: Int, h: Int)? = nil
             do {
                 let info = try WETexture.parse(texData)
                 if let mp4 = info.video {
@@ -564,7 +576,24 @@ enum WESceneConverter {
                     animated[gif] = info
                     notes.append(tr("анимированный слой «%@» сохранён как GIF", name))
                 }
-                img = try WETexture.decode(texData)
+                var decoded = try WETexture.decode(texData)
+                // Персонаж из частей: собираем его по сетке модели, иначе на экране атлас из отдельных голов и рук
+                if let pp = puppetPath {
+                    let w = Int((sizeV.count >= 2 && sizeV[0] > 0 ? sizeV[0] : Double(decoded.width)).rounded())
+                    let h = Int((sizeV.count >= 2 && sizeV[1] > 0 ? sizeV[1] : Double(decoded.height)).rounded())
+                    let animLayer = (obj["animationlayers"] as? [[String: Any]])?.first { bool($0["visible"]) != false }
+                    let animID = (animLayer?["animation"] as? NSNumber)?.intValue
+                    if let md = src.data(pp), let mesh = WEPuppet.parse(md),
+                       let baked = WEPuppet.bake(mesh, anim: animID, atlas: decoded, width: w, height: h) {
+                        // Без костей сетка неподвижна — хватает собранной картинки
+                        if !mesh.bones.isEmpty { puppet = (md, decoded, animID, (animLayer?["rate"] as? NSNumber)?.doubleValue ?? 1, w, h) }
+                        decoded = baked
+                    } else {
+                        notes.append(tr("не удалось собрать персонажа «%@» из частей", name))
+                        continue
+                    }
+                }
+                img = decoded
             } catch {
                 notes.append(tr("текстура «%@»: %@", texName, error.localizedDescription)); continue
             }
@@ -599,24 +628,39 @@ enum WESceneConverter {
             }
             // Световые слои-спрайты (капли, блики) — мягкие края, чтобы не было видно прямоугольников
             if (l.blend == "add" || l.blend == "screen") && dispW < W * 0.9 { l.feather = 0.25 }
-            applyEffects(obj["effects"] as? [[String: Any]] ?? [], to: &l, notes: &notes)
+            // Персонаж с костями: атлас и сетка — для анимации на Metal; собранный кадр в layer-NN.png — запасной
+            if let pz = puppet {
+                let base = file.replacingOccurrences(of: ".png", with: "")
+                images[base + "-atlas.png"] = pz.atlas
+                extraFiles[base + ".mdl"] = pz.mdl
+                l.puppet = base + ".mdl"; l.puppetAtlas = base + "-atlas.png"
+                l.puppetAnim = pz.anim; l.puppetRate = pz.rate
+                l.width = Double(pz.w); l.height = Double(pz.h)
+            }
+            let effects = obj["effects"] as? [[String: Any]] ?? []
+            let fx = WEEffects.convert(effects, layerFile: file, texAspect: Double(img.width) / Double(max(1, img.height)), load: loadTex)
+            if !fx.fx.isEmpty { l.fx = fx.fx }
+            for (k, v) in fx.files { extraFiles[k] = v }
+            applyEffects(effects.enumerated().filter { !fx.handled.contains($0.offset) }.map(\.element), to: &l, notes: &notes)
             doc.layers.append(l)
         }
         if doc.layers.isEmpty && backgroundVideo == nil { throw LWError(tr("в сцене не нашлось слоёв, которые можно перенести")) }
         var seen = Set<String>()
         notes = notes.filter { seen.insert($0).inserted }
-        return Result(doc: doc, images: images, animated: animated, backgroundVideo: backgroundVideo, notes: notes)
+        return Result(doc: doc, images: images, animated: animated, backgroundVideo: backgroundVideo, notes: notes, files: extraFiles)
     }
 
     private static func applyEffects(_ effects: [[String: Any]], to l: inout SceneLayer, notes: inout [String]) {
         for e in effects {
             if bool(e["visible"]) == false { continue }
             let f = (e["file"] as? String ?? "").lowercased()
-            if f.contains("shake") || f.contains("wave") || f.contains("waterflow") || f.contains("ripple") || f.contains("sway") {
-                l.waveEnabled = true; l.waveAmplitude = 0.35; l.waveFrequency = 3; l.waveSpeed = 1.2
-            } else if f.contains("pulse") || f.contains("audio") {
+            // Эффекты движения с масками переносит WEEffects; сюда попадают остальные.
+            // Волну на весь слой больше не ставим: в WE они действуют только внутри маски,
+            // а волна на весь слой заставляла «плыть» всю картинку.
+            let masked = ((e["passes"] as? [[String: Any]])?.first?["textures"] as? [Any])?.contains { ($0 as? String)?.hasPrefix("masks/") == true } ?? false
+            if f.contains("audio") {
                 l.audioPulse = 0.08
-            } else if f.contains("glow") || f.contains("bloom") || f.contains("shine") {
+            } else if (f.contains("glow") || f.contains("bloom") || f.contains("shine")) && !masked {
                 l.glowEnabled = true; l.glowIntensity = 0.45; l.glowRadius = 5
             } else if f.contains("tint") || f.contains("color") {
                 // цветокоррекция WE — оставляем оригинальные цвета
@@ -668,6 +712,7 @@ enum WESceneConverter {
             CGImageDestinationAddImage(d, img, nil)
             CGImageDestinationFinalize(d)
         }
+        for (file, d) in r.files { try d.write(to: dest.appendingPathComponent(file)) }
         try JSONEncoder.lw.encode(r.doc).write(to: dest.appendingPathComponent("scene.json"))
         return Output(type: .scene, entry: "scene.json", notes: r.notes)
     }

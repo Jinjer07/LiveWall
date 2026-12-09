@@ -385,3 +385,57 @@ final class SteamService: ObservableObject {
         }
     }
 }
+
+// MARK: - Пересборка сцен, сделанных старым конвертером
+
+extension SteamService {
+    /// Сцены из Мастерской, сконвертированные старой версией (волна на весь слой вместо эффектов с масками,
+    /// персонажи-«куклы» атласом из отдельных частей), пересобираются из исходников Мастерской.
+    /// Свойства обоев (параллакс, скорость, качество) хранятся в библиотеке и не меняются.
+    func upgradeConvertedScenes() {
+        guard let app else { return }
+        let dirs = existingDirs
+        guard !dirs.isEmpty else { return }
+        var jobs: [(WallpaperItem, URL)] = []
+        for item in app.library.items where item.source == .steam && item.type == .scene {
+            guard let wid = item.workshopID,
+                  let src = dirs.map({ $0.appendingPathComponent(wid, isDirectory: true) }).first(where: { FileManager.default.isDirectory($0) }),
+                  let d = try? Data(contentsOf: item.entryURL),
+                  let doc = try? JSONDecoder().decode(SceneDoc.self, from: d),
+                  (doc.weConv ?? 0) < WESceneConverter.version else { continue }
+            jobs.append((item, src))
+        }
+        guard !jobs.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            for (item, src) in jobs {
+                let fm = FileManager.default
+                let folder = item.folderURL
+                let tmp = folder.deletingLastPathComponent().appendingPathComponent(folder.lastPathComponent + "-upgrade", isDirectory: true)
+                try? fm.removeItem(at: tmp)
+                do {
+                    try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+                    let out = try WESceneConverter.convert(folder: src, into: tmp)
+                    guard out.type == .scene, out.entry == item.entry else { try? fm.removeItem(at: tmp); continue }
+                    // Превью и прочие файлы, которых нет в новой сборке (we-preview, preview.jpg), переносим
+                    let newNames = Set((try? fm.contentsOfDirectory(atPath: tmp.path)) ?? [])
+                    for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where !newNames.contains(name)
+                        && !name.hasPrefix("layer-") && name != "scene.json" {
+                        try? fm.copyItem(at: folder.appendingPathComponent(name), to: tmp.appendingPathComponent(name))
+                    }
+                    let old = folder.deletingLastPathComponent().appendingPathComponent(folder.lastPathComponent + "-old", isDirectory: true)
+                    try? fm.removeItem(at: old)
+                    try fm.moveItem(at: folder, to: old)
+                    do { try fm.moveItem(at: tmp, to: folder) } catch { try? fm.moveItem(at: old, to: folder); throw error }
+                    try? fm.removeItem(at: old)
+                    await MainActor.run {
+                        if LeakProbe.enabled { NSLog("LW scene upgrade %@", item.title) }
+                        AppState.shared.engine.reload(itemID: item.id)
+                    }
+                } catch {
+                    try? fm.removeItem(at: tmp)
+                    if LeakProbe.enabled { NSLog("LW scene upgrade failed %@: %@", item.title, error.localizedDescription) }
+                }
+            }
+        }
+    }
+}

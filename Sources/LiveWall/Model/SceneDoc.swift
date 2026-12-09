@@ -8,7 +8,17 @@ struct SceneDoc: Codable, Equatable {
     var background: String = "#000000"
     var ambient: Bool? = nil          // адаптация к времени суток и погоде
     var ambientPrecip: Bool? = nil    // осадки по погоде
+    var weConv: Int? = nil            // версия конвертера Wallpaper Engine, которой сделана сцена
     var layers: [SceneLayer] = []
+}
+
+/// Эффект слоя, перенесённый из Wallpaper Engine: смещение картинки (волны, тряска, колыхание листвы,
+/// течение, вращение, качание) или прозрачность/тон — только там, где это разрешает маска.
+/// Маска — файл .fxm (сжатый RGBA), каналы зависят от эффекта (см. WESceneConverter.packMask).
+struct SceneFX: Codable, Equatable {
+    var type: String
+    var mask: String? = nil
+    var p: [Double] = []      // до 12 параметров эффекта
 }
 
 struct SceneLayer: Codable, Identifiable, Equatable {
@@ -49,6 +59,13 @@ struct SceneLayer: Codable, Identifiable, Equatable {
     var blend: String = "normal"
     var tint: String = "#ffffff"
     var feather: Double? = nil      // мягкость краёв 0…0.5
+    var fx: [SceneFX]? = nil        // эффекты Wallpaper Engine с масками (рисует только Metal)
+    // Персонаж Wallpaper Engine с костями (puppet): сетка .mdl, атлас частей, анимация. Рисует только Metal,
+    // в остальных местах показывается собранный первый кадр из file. Размер слоя — width × height.
+    var puppet: String? = nil
+    var puppetAtlas: String? = nil
+    var puppetAnim: Int? = nil
+    var puppetRate: Double? = nil
 
     // Цветокоррекция
     var hue: Double = 0

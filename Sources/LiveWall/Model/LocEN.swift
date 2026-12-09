@@ -589,7 +589,7 @@ steamcmd установлен ||| steamcmd installed
 в сцене нет scene.json ||| the scene has no scene.json
 звук «%@» пропущен ||| sound “%@” skipped
 нет модели %@ ||| missing model %@
-анимация персонажа в «%@» не переносится ||| character animation in “%@” is not carried over
+не удалось собрать персонажа «%@» из частей ||| couldn’t assemble the character “%@” from its parts
 нет материала у «%@» ||| “%@” has no material
 встроенная текстура «%@» недоступна ||| built-in texture “%@” is unavailable
 текстура «%@»: %@ ||| texture “%@”: %@

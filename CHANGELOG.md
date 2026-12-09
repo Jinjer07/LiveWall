@@ -2,6 +2,18 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
+## [1.9.1] — 2026-12-09
+
+### Fixed
+- **Wallpaper Engine scene animations are carried over properly.** WE effects such as waves, shake, foliage sway, water flow, ripples, spin and swing only act inside their own mask (branch tips, strands of hair, clouds). LiveWall used to turn any of them into one wave over the whole layer, so the whole picture floated. They now keep their parameters and masks and are drawn on Metal: on “Hystar Sakura Dark” the branch swings from its base, the blossom clusters sway and the clouds drift, while the trunk and the moon stay put. Opacity and tint masks are carried over too.
+- **Puppet characters are no longer broken into pieces.** A WE puppet stores the character as an atlas of separate parts (heads, hands, hair) plus a mesh with bones that puts them in place. LiveWall used to show the bare atlas. It now reads the mesh, bones and animation and plays the animation (the characters in “Good Times – Gojo, Geto, Shoko” breathe and move as in WE). Older boneless meshes are assembled as a still picture, so the demon mask in “Oni Black ~ White”, which was missing entirely, is back.
+- Two-channel WE masks (flow maps) were read with the second channel in transparency, which turned “no motion” into a constant shift.
+- **Already imported Workshop scenes are rebuilt automatically** from the Workshop files on the next launch, if the Workshop folder is still there. Wallpaper settings (parallax, speed, quality) stay as they are.
+
+### Notes
+- Effects that LiveWall can't draw yet (light rays, chromatic aberration, color pulse, blending with other layers) are still skipped and listed when importing. Sound in scenes isn't played.
+- The editor and the WebKit fallback show puppet characters as a still first frame without the mask effects; the desktop (Metal) plays everything. A scene with three animated characters takes about 6–7% CPU.
+
 ## [1.9.0] — 2026-12-08
 
 ### Added
