@@ -2,6 +2,11 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
+## [1.12.1] — 2026-12-09
+
+### Fixed
+- Scenes with particles imported in 1.11 didn't open in 1.12.0 and weren't rebuilt automatically: the saved scene lacked the new refraction fields. Missing fields are now taken from defaults, so such scenes open and are rebuilt on launch.
+
 ## [1.12.0] — 2026-12-09
 
 ### Added

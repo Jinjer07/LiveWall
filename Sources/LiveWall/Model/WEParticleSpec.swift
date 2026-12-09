@@ -53,3 +53,50 @@ struct WEPSpec: Codable, Equatable {
     var ovr: [String: Double] = [:]  // rate, count, size, speed, lifetime, alpha
     var ovrColor: [Double]? = nil    // colorn: 0…1
 }
+
+// Сцены, сохранённые старой версией, могут не содержать новых полей — недостающие берутся по умолчанию
+// (иначе старая сцена не открывается и не пересобирается).
+extension WEPSpec {
+    enum CodingKeys: String, CodingKey {
+        case maxcount, starttime, texture, builtin, additive, refract, refractAmount, normal, overbright, frames, ratio
+        case anim, seq, emitters, inits, ops, renderer, mouseCP, cp, children, origin, scale, angle, ovr, ovrColor
+    }
+    init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func d<T: Decodable>(_ k: CodingKeys, _ v: inout T) throws { if let x = try c.decodeIfPresent(T.self, forKey: k) { v = x } }
+        try d(.maxcount, &maxcount); try d(.starttime, &starttime)
+        texture = try c.decodeIfPresent(String.self, forKey: .texture)
+        builtin = try c.decodeIfPresent(String.self, forKey: .builtin)
+        try d(.additive, &additive); try d(.refract, &refract); try d(.refractAmount, &refractAmount)
+        normal = try c.decodeIfPresent(String.self, forKey: .normal)
+        try d(.overbright, &overbright)
+        frames = try c.decodeIfPresent([[Double]].self, forKey: .frames)
+        try d(.ratio, &ratio); try d(.anim, &anim); try d(.seq, &seq)
+        try d(.emitters, &emitters); try d(.inits, &inits); try d(.ops, &ops); try d(.renderer, &renderer)
+        try d(.mouseCP, &mouseCP); try d(.cp, &cp); try d(.children, &children)
+        try d(.origin, &origin); try d(.scale, &scale); try d(.angle, &angle); try d(.ovr, &ovr)
+        ovrColor = try c.decodeIfPresent([Double].self, forKey: .ovrColor)
+    }
+}
+
+extension WEPChild {
+    enum CodingKeys: String, CodingKey { case type, origin, scale, probability, maxcount, sys }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(type: try c.decodeIfPresent(String.self, forKey: .type) ?? "static", sys: try c.decode(WEPSpec.self, forKey: .sys))
+        if let x = try c.decodeIfPresent([Double].self, forKey: .origin) { origin = x }
+        if let x = try c.decodeIfPresent([Double].self, forKey: .scale) { scale = x }
+        if let x = try c.decodeIfPresent(Double.self, forKey: .probability) { probability = x }
+        maxcount = try c.decodeIfPresent(Int.self, forKey: .maxcount)
+    }
+}
+
+extension WEPComp {
+    enum CodingKeys: String, CodingKey { case name, v }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(name: try c.decodeIfPresent(String.self, forKey: .name) ?? "")
+        if let x = try c.decodeIfPresent([String: [Double]].self, forKey: .v) { v = x }
+    }
+}
