@@ -369,7 +369,7 @@ enum WESceneConverter {
     }
 
     /// Версия конвертера. Сцены, сделанные старой версией, пересобираются из Мастерской (см. upgradeScenes).
-    static let version = 4
+    static let version = 5
 
     /// Источник файлов: scene.pkg или распакованная папка проекта.
     struct Source {
@@ -635,9 +635,12 @@ enum WESceneConverter {
                 let fx = WEEffects.convert(effects, layerFile: file, texAspect: l.width / max(1, l.height), load: loadTex)
                 for (k, v) in fx.files { extraFiles[k] = v }
                 notes += fx.notes
-                reportEffects(effects.enumerated().filter { !fx.handled.contains($0.offset) }.map(\.element), notes: &notes)
-                guard !fx.fx.isEmpty else { continue }
-                l.fx = fx.fx
+                let sh = WEShaderImport.convert(effects, src: src, files: &extraFiles, images: &images)
+                notes += sh.notes
+                reportEffects(effects.enumerated().filter { !fx.handled.contains($0.offset) && !sh.handled.contains($0.offset) }.map(\.element), notes: &notes)
+                guard !fx.fx.isEmpty || !sh.shaders.isEmpty else { continue }
+                if !fx.fx.isEmpty { l.fx = fx.fx }
+                if !sh.shaders.isEmpty { l.shaders = sh.shaders }
                 bindings(&l)
                 doc.layers.append(l)
                 continue
@@ -757,7 +760,10 @@ enum WESceneConverter {
             if !fx.fx.isEmpty { l.fx = fx.fx }
             for (k, v) in fx.files { extraFiles[k] = v }
             notes += fx.notes
-            reportEffects(effects.enumerated().filter { !fx.handled.contains($0.offset) }.map(\.element), notes: &notes)
+            let sh = WEShaderImport.convert(effects, src: src, files: &extraFiles, images: &images)
+            if !sh.shaders.isEmpty { l.shaders = sh.shaders }
+            notes += sh.notes
+            reportEffects(effects.enumerated().filter { !fx.handled.contains($0.offset) && !sh.handled.contains($0.offset) }.map(\.element), notes: &notes)
             doc.layers.append(l)
         }
         if !sounds.isEmpty { doc.sounds = sounds }

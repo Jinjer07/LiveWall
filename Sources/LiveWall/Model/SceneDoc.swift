@@ -87,6 +87,7 @@ struct SceneLayer: Codable, Identifiable, Equatable {
     var tint: String = "#ffffff"
     var feather: Double? = nil      // мягкость краёв 0…0.5
     var fx: [SceneFX]? = nil        // эффекты Wallpaper Engine с масками (рисует только Metal)
+    var shaders: [SceneShader]? = nil  // эффекты авторов со своим шейдером — применяются до fx (только Metal)
     // Персонаж Wallpaper Engine с костями (puppet): сетка .mdl, атлас частей, анимация. Рисует только Metal,
     // в остальных местах показывается собранный первый кадр из file. Размер слоя — width × height.
     var puppet: String? = nil

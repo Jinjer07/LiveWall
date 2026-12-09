@@ -2,6 +2,19 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
+## [1.12.0] — 2026-12-09
+
+### Added
+- **Author shader effects from Wallpaper Engine** (`effects/workshop/…`). An author's shader is carried over as is and translated into Metal on the fly: uniforms, textures, combos, multiple passes and intermediate buffers, parameters from the scene and their bindings to wallpaper properties, time, cursor, audio spectrum and time of day. WE's common functions (blend modes, blur, colour, perspective) have their own implementations. On a set of 232 WE shaders, 213 compile (the rest are for 3D models and the editor). A shader that doesn't compile is skipped and the layer is drawn without it.
+- **Refraction particles.** Particles with refraction distort the image beneath them using a normal map and multiply it by their own colour, as in WE (magic pulses, fireworks with a shock wave). WE's built-in normal maps are replaced by procedural ones (ring, swirl, dome).
+
+### Changed
+- An effect that depends on neither time, cursor nor audio is computed once instead of every frame. Consecutive refraction systems share one copy of the frame.
+
+### Notes
+- Imported Workshop scenes are rebuilt automatically on the next launch.
+- Still not carried over: 3D models and lights, effects that read another layer.
+
 ## [1.11.0] — 2026-12-09
 
 ### Added

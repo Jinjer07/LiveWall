@@ -34,6 +34,18 @@ enum WEParticleImport {
             if let combos = pass["combos"] as? [String: Any], (num(combos["REFRACT"]) ?? 0) > 0 { s.refract = true }
             if let csv = pass["constantshadervalues"] as? [String: Any] {
                 for (k, v) in csv where WECatalog.norm(k).contains("overbright") { s.overbright = num(v) ?? 1 }
+                for (k, v) in csv where WECatalog.norm(k).contains("refractamount") { s.refractAmount = num(v) ?? 0.05 }
+            }
+            // Преломление: вторая текстура — карта нормалей. Встроенные карты WE заменяются процедурными.
+            if s.refract {
+                let nt = ((pass["textures"] as? [Any]) ?? []).dropFirst().first as? String ?? ""
+                let low = nt.lowercased()
+                if nt.isEmpty || low.contains("ring") { s.normal = "builtin:ring" }
+                else if low.contains("pinch") || low.contains("rotate") || low.contains("swirl") { s.normal = "builtin:pinch" }
+                else if let d = src.data("materials/\(nt).tex"), let img = try? WETexture.decode(d, mask: false) {
+                    let fn = String(format: "particle-n%02d.png", images.count + 1)
+                    images[fn] = img; s.normal = fn
+                } else { s.normal = "builtin:dome" }
             }
             if let tex = (pass["textures"] as? [Any])?.first as? String, !tex.isEmpty {
                 if let c = texCache[tex] {

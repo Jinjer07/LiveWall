@@ -31,7 +31,9 @@ struct WEPSpec: Codable, Equatable {
     var texture: String? = nil       // картинка из сцены (png в папке обоев)
     var builtin: String? = nil       // встроенная текстура WE — рисуется процедурно: halo, drop, smoke, leaf…
     var additive: Bool = false
-    var refract: Bool = false        // частицы-преломление (искажают фон) — не рисуются
+    var refract: Bool = false        // частицы-преломление: искажают то, что нарисовано под ними
+    var refractAmount: Double = 0.05 // сила преломления (доля экрана)
+    var normal: String? = nil        // карта нормалей: встроенная WE → "ring", "pinch", "dome"; из пакета — png
     var overbright: Double = 1
     var frames: [[Double]]? = nil    // спрайт-лист: x, y, w, h кадров в долях текстуры
     var ratio: Double = 1            // высота кадра / ширина
