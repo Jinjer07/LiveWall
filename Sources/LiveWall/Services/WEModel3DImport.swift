@@ -29,6 +29,8 @@ enum WEModel3DImport {
                let img = try? WETexture.decode(td) {
                 let f = String(format: "model-%02d-%d.png", index, k)
                 images[f] = img; file = f
+            } else if let tn = (pass["textures"] as? [Any])?.first as? String, tn.hasPrefix("_rt_imageLayerComposite_") {
+                file = tn          // картинка другого слоя — рендерер подставит её текстуру
             } else if let tn = (pass["textures"] as? [Any])?.first as? String, !tn.contains("white") {
                 notes.append(tr("текстура «%@» 3D-модели недоступна", tn))
             }

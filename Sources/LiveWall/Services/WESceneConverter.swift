@@ -370,7 +370,7 @@ enum WESceneConverter {
     }
 
     /// Версия конвертера. Сцены, сделанные старой версией, пересобираются из Мастерской (см. upgradeScenes).
-    static let version = 9
+    static let version = 10
 
     /// Источник файлов: scene.pkg или распакованная папка проекта.
     struct Source {
@@ -493,6 +493,7 @@ enum WESceneConverter {
         let parallaxAmount = num(general["cameraparallaxamount"]) ?? 0.5
 
         let objects = resolveParents(scene["objects"] as? [[String: Any]] ?? [])
+        let referenced = referencedLayers(objects, src: src)
         var texIndex = 0
         var particleTex: [String: (file: String?, builtin: String?, frames: [[Double]]?, ratio: Double)] = [:]
         var sounds: [SceneSound] = []
@@ -502,7 +503,20 @@ enum WESceneConverter {
         for obj in objects {
             // Видимость: «visible»: false — объект выключен; {"user": …} — зависит от свойства обоев
             let showIf = cond(obj["visible"])
-            if showIf == nil && bool(obj["visible"]) == false { continue }
+            // Скрытый слой, картинку которого берут другие объекты, остаётся источником: рисуется только в свою текстуру
+            let wid = (obj["id"] as? NSNumber)?.intValue
+            let isRef = wid.map { referenced.contains($0) } ?? false
+            let asSource = showIf == nil && bool(obj["visible"]) == false && isRef
+            if showIf == nil && bool(obj["visible"]) == false && !asSource { continue }
+            let layersBefore = doc.layers.count
+            defer {
+                if isRef, let wid {
+                    for i in layersBefore..<doc.layers.count {
+                        doc.layers[i].weId = wid
+                        if asSource { doc.layers[i].source = true }
+                    }
+                }
+            }
             let name = (obj["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Layer"
             let kind = WEObjectKind.of(obj, model: (obj["image"] as? String).flatMap { src.json($0) })
             let scripts = scriptsOf(obj)
@@ -843,6 +857,27 @@ enum WESceneConverter {
             doc.layers.append(l)
         }
         if !sounds.isEmpty { doc.sounds = sounds }
+        // Ссылки на картинки слоёв, которые не перенеслись (видео, приложение): без них, с заметкой
+        let carried = Set(doc.layers.compactMap { $0.weId })
+        func missing(_ spec: String?) -> Int? {
+            guard let spec, spec.hasPrefix("_rt_imageLayerComposite_"), let id = MetalSceneRenderer.compositeId(spec) else { return nil }
+            return carried.contains(id) ? nil : id
+        }
+        for i in doc.layers.indices {
+            if var m = doc.layers[i].model {
+                for k in m.textures.indices { if let id = missing(m.textures[k]) {
+                    m.textures[k] = nil; notes.append(tr("картинка слоя %@ для 3D-модели не переносится", String(id)))
+                } }
+                doc.layers[i].model = m
+            }
+            if let fx = doc.layers[i].fx {
+                let kept = fx.filter { f in
+                    guard let id = missing(f.mask) else { return true }
+                    notes.append(tr("эффект «%@» смешивает с другим слоем — не переносится", f.type)); _ = id; return false
+                }
+                doc.layers[i].fx = kept.isEmpty ? nil : kept
+            }
+        }
         // Камера и свет нужны 3D-моделям и освещённым слоям
         let needsLight = modelCount > 0 || doc.layers.contains { $0.normalMap != nil }
         if !lights.isEmpty && needsLight { doc.lights = lights }
@@ -873,6 +908,33 @@ enum WESceneConverter {
     /// У объекта с `parent` положение, масштаб и поворот заданы в системе родителя (группы или другого слоя).
     /// Переводим их в мировые, а видимость родителя переносим на детей: скрытый родитель скрывает всех потомков,
     /// видимость по свойству обоев наследуется, если у ребёнка своей нет.
+    /// id объектов, чью картинку читают другие: «_rt_imageLayerComposite_<id>_a/_b» в эффектах чужих объектов
+    /// и в материалах (3D-моделей). Ссылка объекта на самого себя — это его же картинка до эффекта, не источник.
+    static func referencedLayers(_ objects: [[String: Any]], src: Source) -> Set<Int> {
+        guard let rx = try? NSRegularExpression(pattern: #"_rt_imageLayerComposite_(\d+)_[ab]"#) else { return [] }
+        func ids(_ d: Data) -> [Int] {
+            guard let s = String(data: d, encoding: .utf8), s.contains("_rt_imageLayerComposite_") else { return [] }
+            return rx.matches(in: s, range: NSRange(s.startIndex..., in: s)).compactMap { m in
+                Range(m.range(at: 1), in: s).flatMap { Int(s[$0]) }
+            }
+        }
+        var out = Set<Int>()
+        for o in objects {
+            let own = (o["id"] as? NSNumber)?.intValue
+            guard let d = try? JSONSerialization.data(withJSONObject: o) else { continue }
+            for i in ids(d) where i != own { out.insert(i) }
+        }
+        // Материалы: из пакета или из папки проекта
+        if let pkg = src.pkg {
+            for (k, d) in pkg.files where k.hasPrefix("materials/") && k.hasSuffix(".json") { out.formUnion(ids(d)) }
+        } else if let en = FileManager.default.enumerator(at: src.folder.appendingPathComponent("materials"), includingPropertiesForKeys: nil) {
+            for case let u as URL in en where u.pathExtension == "json" {
+                if let d = try? Data(contentsOf: u) { out.formUnion(ids(d)) }
+            }
+        }
+        return out
+    }
+
     static func resolveParents(_ objs: [[String: Any]]) -> [[String: Any]] {
         guard objs.contains(where: { $0["parent"] != nil }) else { return objs }
         func idOf(_ v: Any?) -> Int? { (v as? NSNumber)?.intValue ?? (v as? String).flatMap { Int($0) } }

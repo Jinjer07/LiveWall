@@ -108,6 +108,10 @@ struct SceneLayer: Codable, Identifiable, Equatable {
     var post: Bool? = nil
     var weBlend: Int? = nil         // режим смешивания слоя WE (0…32), если его нет среди обычных
     var weParticle: WEPSpec? = nil  // система частиц WE как есть (рисует Metal, см. WEParticles)
+    // Слой, картинку которого берут другие (материал 3D-модели, эффект): id объекта WE и «только источник» —
+    // скрытый в WE слой, который рисуется не на экран, а в свою текстуру (_rt_imageLayerComposite_<weId>)
+    var weId: Int? = nil
+    var source: Bool? = nil
 
     // Цветокоррекция
     var hue: Double = 0

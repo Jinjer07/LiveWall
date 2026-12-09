@@ -310,4 +310,22 @@ scene('11-sound', [image_obj('11-sound', 'Back', (960, 540), (1920, 1080)),
                    {'name': 'Tone', 'sound': ['sounds/tone.wav'], 'volume': {'user': 'vol', 'value': 0.3}, 'playbackmode': 'loop'}],
       props={'vol': {'type': 'slider', 'value': 0.3, 'min': 0, 'max': 1, 'text': 'Volume'}},
       expect={'sounds': 1})
+# 12. Картинка другого слоя (_rt_imageLayerComposite): скрытый слой-источник для материала модели и для blend
+c = '12-layer-ref'
+put(c, 'models/box.mdl', mdl_static_box('materials/boxrt.json'))
+put(c, 'materials/boxrt.json', {'passes': [{'shader': 'generic4', 'textures': ['_rt_imageLayerComposite_101_a'], 'combos': {'LIGHTING': 1}}]})
+src = image_obj(c, 'Skin', (960, 540), (256, 256), color=(40, 200, 90), visible=False, id=101, effects=[fx('tint', {'color': '1 0.3 0.3', 'alpha': 0.5})])
+mixsrc = image_obj(c, 'Mix', (960, 540), (128, 128), color=(250, 250, 40), visible=False, id=102)
+hidden = image_obj(c, 'Unused Hidden', (960, 540), (128, 128), visible=False, id=103)
+back = image_obj(c, 'Back', (960, 540), (1920, 1080), color=(60, 60, 140), id=104,
+                 effects=[{'file': 'effects/blend/effect.json', 'id': 900, 'visible': True,
+                           'passes': [{'constantshadervalues': {'multiply': 0.5}, 'textures': [None, '_rt_imageLayerComposite_102_a']}]}])
+scene(c, [back, src, mixsrc, hidden,
+          {'name': 'Box', 'id': 105, 'model': 'models/box.mdl', 'origin': '960 540 200', 'angles': '0.5 0.6 0', 'scale': '300 300 300'}],
+      general={'ambientcolor': '0.4 0.4 0.4'},
+      camera={'center': '960 540 0', 'eye': '960 540 1000', 'up': '0 1 0'},
+      expect={'layers': [{'name': 'Box', 'model': True}, {'name': 'Skin', 'source': True, 'fx': 1}, {'name': 'Mix', 'source': True},
+                         {'name': 'Back', 'fx': 1}],
+              'absent': ['Unused Hidden'], 'notesLack': ['другим слоем', 'недоступна']})
+
 print('fixtures:', len([d for d in os.listdir(OUT) if os.path.isdir(os.path.join(OUT, d))]))

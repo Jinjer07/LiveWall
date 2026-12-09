@@ -407,7 +407,9 @@ enum WEEffects {
             if type == 0 { continue }
             guard out.fx.count < maxPerLayer else { out.notes.append(tr("у слоя больше %@ эффектов — лишние пропущены", maxPerLayer)); continue }
             let P = WEFxParams(e, name: name)
-            if P.readsOtherLayer && name == "blend" { out.notes.append(tr("эффект «%@» смешивает с другим слоем — не переносится", name)); continue }
+            // blend с картинкой другого слоя: текстура слоя подставляется рендерером вместо маски
+            let liveBlend = name == "blend" ? P.textures[1].flatMap { $0.hasPrefix("_rt_imageLayerComposite_") ? $0 : nil } : nil
+            if P.readsOtherLayer && name == "blend" && liveBlend == nil { out.notes.append(tr("эффект «%@» смешивает с другим слоем — не переносится", name)); continue }
             var p = [Double](repeating: 0, count: paramCount)
             // Каналы маски: r, g, b, a — по каждому: путь текстуры и какой её канал взять
             var chans: [(String, Int)?] = [nil, nil, nil, nil]
@@ -553,6 +555,11 @@ enum WEEffects {
                 p[10] = P.blendMode; p[11] = Double(P.combo("MODE"))
                 useMask()
             case 27: // blend: текстура из пакета, накладывается режимом смешивания
+                if let lb = liveBlend {
+                    p[0] = P.n("multiply", 1); p[1] = P.blendMode
+                    var fx = SceneFX(type: name, mask: lb, p: p); fx.p.append(Double(type))
+                    out.fx.append(fx); continue
+                }
                 guard let bt = P.tex(1) else { continue }
                 p[0] = P.n("multiply", 1); p[1] = P.blendMode
                 chans = [(bt, 0), (bt, 1), (bt, 2), (bt, 3)]; defaults = [255, 255, 255, 255]

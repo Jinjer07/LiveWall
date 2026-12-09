@@ -65,7 +65,14 @@ for c in cases:
         if m:
             if not os.path.exists(os.path.join(conv, c, m['mdl'])): fail(c, 'нет %s' % m['mdl'])
             for t in m.get('textures', []):
-                if t and not os.path.exists(os.path.join(conv, c, t)): fail(c, 'нет текстуры модели %s' % t)
+                # Картинка другого слоя: в сцене должен быть слой с этим id WE
+                rt = re.match(r'_rt_imageLayerComposite_(\d+)_', t or '')
+                if rt:
+                    if not any(x.get('weId') == int(rt.group(1)) for x in L): fail(c, 'нет слоя-источника %s для модели' % rt.group(1))
+                elif t and not os.path.exists(os.path.join(conv, c, t)): fail(c, 'нет текстуры модели %s' % t)
+        for f in l.get('fx') or []:
+            rt = re.match(r'_rt_imageLayerComposite_(\d+)_', f.get('mask') or '')
+            if rt and not any(x.get('weId') == int(rt.group(1)) for x in L): fail(c, 'нет слоя-источника %s для эффекта' % rt.group(1))
         for v in ('x', 'y', 'scale', 'opacity', 'width', 'height'):
             x = l.get(v)
             if isinstance(x, float) and (x != x or abs(x) > 1e7): fail(c, 'странное %s=%r у «%s»' % (v, x, l.get('name')))
@@ -78,7 +85,7 @@ for c in cases:
         for k, v in e.items():
             if k == 'name': continue
             if k == 'kind' and l.get('kind') != v: fail(c, '%s: kind %s, ждали %s' % (tag, l.get('kind'), v))
-            elif k in ('file', 'normalMap', 'weParticle', 'model', 'post') and bool(l.get(k)) != v: fail(c, '%s: %s=%r' % (tag, k, l.get(k)))
+            elif k in ('file', 'normalMap', 'weParticle', 'model', 'post', 'source') and bool(l.get(k)) != v: fail(c, '%s: %s=%r' % (tag, k, l.get(k)))
             elif k == 'png' and not (l.get('file', '').endswith('.png')): fail(c, '%s: не png' % tag)
             elif k in ('x', 'y') and abs((l.get(k) or 0) - v) > 0.004: fail(c, '%s: %s=%.4f, ждали %.4f' % (tag, k, l.get(k) or 0, v))
             elif k == 'scaleMul':

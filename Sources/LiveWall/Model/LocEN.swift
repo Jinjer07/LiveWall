@@ -655,6 +655,7 @@ LiveWall ставит стоп-кадр текущих обоев системн
 это программа для Windows (.exe) — на Mac её не запустить ||| this is a Windows program (.exe) — it can’t run on a Mac
 объект «%@» (%@) не переносится ||| object “%@” (%@) isn’t carried over
 текстура «%@» 3D-модели недоступна ||| texture “%@” of a 3D model is unavailable
+картинка слоя %@ для 3D-модели не переносится ||| layer %@ image for a 3D model isn’t carried over
 3D-модель «%@» не удалось прочитать ||| couldn't read 3D model “%@”
 эффекты 3D-модели «%@» не переносятся ||| effects on 3D model “%@” are not carried over
 источники света без 3D-моделей и карт нормалей ни на что не влияют ||| lights have no effect without 3D models or normal maps

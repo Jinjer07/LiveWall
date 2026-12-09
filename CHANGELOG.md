@@ -2,6 +2,19 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [SemVer](https://semver.org/).
 
+## [1.16.0] — 2026-12-09
+
+### Added
+- Layer images (`_rt_imageLayerComposite_<id>`): a 3D model material, a `blend` effect or an author shader can now use another layer's finished image (with its effects). Hidden layers referenced this way are kept as offscreen sources and are not drawn on screen. Converter version 10.
+- Test case `12-layer-ref`: a hidden layer as a model texture and as a `blend` source.
+
+### Fixed
+- Models in format MDLV0022+ with several parts kept only the first part (e.g. a character's face without the body). All parts are read now.
+
+### Notes
+- Checked on two Workshop wallpapers that use layer images (a concert with costumes on 3D characters, the Three-Body problem) and on the user's scenes. The wallpapers were downloaded only for the check and deleted afterwards.
+- Known: in an HDR scene with full ambient light, 3D characters come out overexposed (no tone mapping yet).
+
 ## [1.15.2] — 2026-12-09
 
 ### Fixed

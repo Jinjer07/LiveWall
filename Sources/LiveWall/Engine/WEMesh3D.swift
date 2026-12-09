@@ -99,7 +99,8 @@ enum WEMesh3D {
                 part.idx.append(UInt32(min(v, max(0, n - 1))))
             }
             parts.append(part)
-            // v21+: необязательные uv2 и диапазоны частей; v22+: маски — формат не разобран, дальше не читаем
+            // v21+: необязательные uv2 и диапазоны частей; v22+: ещё счётчик (u32, видимо, морфы) —
+            // нулевой пропускаем и читаем следующую часть, ненулевой не разобран — дальше не читаем
             if ver >= 21 {
                 guard let a = u8() else { break }
                 if a == 1 {
@@ -111,7 +112,7 @@ enum WEMesh3D {
                 } else if a != 0 { break }
                 guard let hasParts = u8() else { break }
                 if hasParts != 0 { guard let pb = u32() else { break }; p += Int(pb) }
-                if ver > 21 { break }
+                if ver > 21 { guard let extra = u32(), extra == 0 else { break } }
             }
         }
         return (parts, p)

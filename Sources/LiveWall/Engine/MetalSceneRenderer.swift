@@ -730,6 +730,10 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     private var timer: DispatchSourceTimer?
     private let inFlight = DispatchSemaphore(value: 3)
     private var frameIndex = 0
+    // Картинки слоёв, которые берут другие (_rt_imageLayerComposite_<id>): id объекта WE → текстура и её версия
+    private var layerComp: [Int: MTLTexture] = [:]
+    private var layerCompVer: [Int: String] = [:]
+    private var compTarget: [String: MTLTexture] = [:]
 
     // Ресурсы
     private struct Tex { let t: MTLTexture; let w: Int; let h: Int }
@@ -1060,6 +1064,21 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
             guard let L = effective(L0) else { continue }      // скрытого персонажа не рисуем
             if let t = renderPuppet(L, cb: cb) { puppetTex[L.id] = t }
         }
+        // Слои-источники: их картинка (с эффектами) нужна моделям и эффектам других слоёв — считаем до них
+        layerComp.removeAll(keepingCapacity: true)
+        for L0 in scene.layers where L0.kind == .image && L0.weId != nil && L0.model == nil && L0.post != true {
+            guard let wid = L0.weId, let L = effective(L0) else { continue }
+            let isPuppet = puppetTex[L.id] != nil
+            guard var base = puppetTex[L.id] ?? L.file.flatMap({ texture($0)?.t }) else { continue }
+            var dynamic = isPuppet
+            if L.shaders != nil, let o = runShaders(L, input: base, animatedInput: isPuppet, cb: cb) {
+                base = o
+                if shaderStatic[L.id] == nil { dynamic = true }
+            }
+            if let fx = L.fx, !fx.isEmpty, let r = renderComposite(L, base, cb: cb) { base = r; dynamic = true }
+            layerComp[wid] = base
+            layerCompVer[wid] = "\(ObjectIdentifier(base).hashValue)-\(dynamic ? frameIndex : 0)"
+        }
         // 3D-модели — в свои текстуры слоёв (готовая картинка переиспользуется, пока не меняются поза, свет и тени)
         let modelLayers = scene.layers.filter { $0.kind == .image && $0.model != nil }.compactMap { effective($0) }
         if !modelLayers.isEmpty {
@@ -1071,7 +1090,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         } else { shadowKey = "" }
         // Слои с картой нормалей под светом сцены
         var litOut: [String: Tex] = [:]
-        for L0 in scene.layers where L0.kind == .image && L0.normalMap != nil && L0.shaders == nil {
+        for L0 in scene.layers where L0.kind == .image && L0.normalMap != nil && L0.shaders == nil && L0.source != true {
             guard let L = effective(L0), let t = L.file.flatMap({ texture($0) }) else { continue }
             if let lt = litTexture(L, t, cb: cb) { litOut[L.id] = lt }
         }
@@ -1079,7 +1098,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         refractSrc = nil; drawnSinceCopy = true
         // Эффекты авторов: свои проходы над картинкой слоя, результат рисуется вместо неё
         var shaderOut: [String: MTLTexture] = [:]
-        for L0 in scene.layers where L0.kind == .image && L0.post != true && L0.shaders != nil {
+        for L0 in scene.layers where L0.kind == .image && L0.post != true && L0.shaders != nil && L0.source != true {
             guard let L = effective(L0) else { continue }
             let input = puppetTex[L.id] ?? L.file.flatMap { texture($0)?.t }
             guard let input else { continue }
@@ -1088,7 +1107,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         // Лучи слоёв — заранее, в своих маленьких проходах
         let pxk = Float(target.width) / Float(max(1, W))
         var layerRays: [String: Rays] = [:]
-        for L0 in scene.layers where L0.kind == .image && L0.post != true && L0.fx != nil {
+        for L0 in scene.layers where L0.kind == .image && L0.post != true && L0.fx != nil && L0.source != true {
             guard let L = effective(L0) else { continue }
             let t: Tex?
             if let so = shaderOut[L.id] { t = Tex(t: so, w: so.width, h: so.height) }
@@ -1106,7 +1125,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
         rp.colorAttachments[0].clearColor = MTLClearColor(red: Double(bg.x), green: Double(bg.y), blue: Double(bg.z), alpha: 1)
         guard var enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
         enc.setFragmentSamplerState(gpu.sampler, index: 0)
-        for L0 in scene.layers {
+        for L0 in scene.layers where L0.source != true {     // слой-источник рисуется только в свою текстуру
             guard let L = effective(L0) else { continue }
             // Всё, кроме частиц-преломления, меняет картинку — следующему преломлению нужна свежая копия
             if !(L.kind == .particles && L.weParticle.map(Self.hasRefract) == true) { drawnSinceCopy = true }
@@ -1282,6 +1301,7 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
             if s == "_prev" { return (prev, true) }   // «previous» в любом слоте, не только в нулевом
             if s.hasPrefix("_fbo:") { return (fbos[String(s.dropFirst(5))] ?? prev, true) }
             if s.hasPrefix("util/") { return (utilTexture(s), true) }
+            if s.hasPrefix("_rt_imageLayerComposite_"), let t = texture(s) { return (t.t, true) }
             if s.hasPrefix("_rt_") { return (utilTexture("util/black"), true) }
             if let t = texture(s) { return (t.t, true) }
             return (utilTexture("util/black"), failed.contains(s))
@@ -1292,6 +1312,40 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
             if d.hasPrefix("_rt_") { return (utilTexture("util/black"), true) }
         }
         return (utilTexture("util/white"), true)
+    }
+
+    /// «_rt_imageLayerComposite_218_a» → 218.
+    nonisolated static func compositeId(_ s: String) -> Int? {
+        let rest = s.dropFirst("_rt_imageLayerComposite_".count)
+        return Int(rest.prefix(while: { $0.isNumber }))
+    }
+
+    /// Слой-источник с эффектами — в свою текстуру (размер картинки, не больше 2048): так его видят модели и эффекты.
+    private func renderComposite(_ L: SceneLayer, _ base: MTLTexture, cb: MTLCommandBuffer) -> MTLTexture? {
+        let k = min(1.0, 2048.0 / Double(max(base.width, base.height)))
+        let tw = max(1, Int(Double(base.width) * k)), th = max(1, Int(Double(base.height) * k))
+        var t = compTarget[L.id]
+        if t == nil || t!.width != tw || t!.height != th {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: tw, height: th, mipmapped: false)
+            td.usage = [.renderTarget, .shaderRead]; td.storageMode = .private
+            t = gpu.device.makeTexture(descriptor: td); compTarget[L.id] = t
+        }
+        guard let t else { return nil }
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = t
+        rp.colorAttachments[0].loadAction = .clear
+        rp.colorAttachments[0].storeAction = .store
+        rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return nil }
+        enc.setFragmentSamplerState(gpu.sampler, index: 0)
+        // quad считает координаты от размера экрана (W, H) — на время прохода это размер текстуры
+        let saveW = W, saveH = H
+        W = CGFloat(tw); H = CGFloat(th)
+        quad(enc, Tex(t: base, w: base.width, h: base.height), Xf(cx: Float(tw) / 2, cy: Float(th) / 2, sw: Float(tw), sh: Float(th), rot: 0),
+             blend: "normal", tint: SIMD4(1, 1, 1, 1), opacity: 1, hsb: SIMD3(0, 1, 1), wave: .zero, blur: 0, feather: 0, fx: L.fx)
+        W = saveW; H = saveH
+        enc.endEncoding()
+        return t
     }
 
     /// Встроенные текстуры WE util/… (в пакетах их нет): белая, чёрная, шум.
@@ -1981,7 +2035,8 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
             if let t = texture(f) { return t.t }
             texReady = false; return gpu.white
         }
-        let key = "\(tw)x\(th)|\(crop)|\(lights.key)|\(L.opacity)|\(L.tint)|\(pose)|\(shadowKey)"
+        let compVer = mz.parts.compactMap { $0.tex.flatMap { Self.compositeId($0) }.flatMap { layerCompVer[$0] } }.joined(separator: ",")
+        let key = "\(tw)x\(th)|\(crop)|\(compVer)|\(lights.key)|\(L.opacity)|\(L.tint)|\(pose)|\(shadowKey)"
         if mz.key == key, let t = mz.target { return t }
         if mz.target?.width != tw || mz.target?.height != th {
             let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: tw, height: th, mipmapped: false)
@@ -2535,6 +2590,11 @@ final class MetalSceneRenderer: NSObject, WallpaperRenderer {
     }
 
     private func texture(_ file: String) -> Tex? {
+        if file.hasPrefix("_rt_imageLayerComposite_") {
+            // Картинка другого слоя; источника нет (не перенесён) — прозрачная пустота вместо ожидания загрузки
+            if let id = Self.compositeId(file), let t = layerComp[id] { return Tex(t: t, w: t.width, h: t.height) }
+            let b = utilTexture("util/black"); return Tex(t: b, w: b.width, h: b.height)
+        }
         if let t = textures[file] { return t }
         guard !loading.contains(file), !failed.contains(file) else { return nil }
         loading.insert(file)
